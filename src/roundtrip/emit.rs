@@ -17,6 +17,7 @@ use super::ast::{
 };
 use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
+use super::source_text::{text_of, FileSources};
 use super::splice::{
     below_foot_comments, flow_gap_for_added, keeps_line_breaks_at_end, replace_in_source,
 };
@@ -4296,7 +4297,7 @@ pub struct UnstorableEdit {
 /// can store.
 pub fn collect_include_changes(
     nodes: &[YamlNode],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
@@ -4304,12 +4305,12 @@ pub fn collect_include_changes(
             let Boundary::File(file, file_id) = boundary else {
                 return;
             };
-            let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
+            let cached = text_of(file_sources, file_id);
             let written = match cached {
                 Some(src) if !file.modified() => fallible::copy_bytes(src.as_bytes())
                     .and_then(WrittenFile::from_tree)
                     .map(WrittenFile::left_as_loaded),
-                _ => file.emit(cached.map(String::as_str)),
+                _ => file.emit(cached),
             };
             out.push((file_id, written));
         })?;
@@ -4323,7 +4324,7 @@ pub fn collect_include_changes(
 /// for an edit that does not fit its text would.
 pub fn collect_include_renderings(
     nodes: &[YamlNode],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
@@ -4331,9 +4332,7 @@ pub fn collect_include_renderings(
             let Boundary::File(file, file_id) = boundary else {
                 return;
             };
-            let source = file_sources
-                .get(file_id as usize)
-                .and_then(Option::as_deref);
+            let source = text_of(file_sources, file_id);
             let rendered = file
                 .emit(source)
                 .and_then(|written| WrittenFile::from_tree(written.from_tree))
@@ -4356,7 +4355,7 @@ pub fn collect_include_renderings(
 /// since.
 pub fn collect_changed_include_changes(
     nodes: &[YamlNode],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
     has_a_say: impl Fn(u32) -> bool,
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
@@ -4365,9 +4364,7 @@ pub fn collect_changed_include_changes(
             let Boundary::File(file, file_id) = boundary else {
                 return;
             };
-            let source = file_sources
-                .get(file_id as usize)
-                .and_then(Option::as_deref);
+            let source = text_of(file_sources, file_id);
             if file.modified() {
                 out.push((file_id, file.emit(source)));
             } else if let Some(source) = source.filter(|_| has_a_say(file_id)) {

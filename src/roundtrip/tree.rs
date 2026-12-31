@@ -1,5 +1,7 @@
 //! Immutable, bulk snapshots of parsed nodes for host-side transformations.
 
+use std::sync::Arc;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
@@ -11,6 +13,7 @@ use super::document::{
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
+use super::source_text::SourceText;
 use super::value::{is_ast_merge_key, is_written_merge_key};
 use crate::resolver::Schema;
 
@@ -38,10 +41,8 @@ pub struct YAMLRocksTreeNode {
     comment_after: Option<String>,
     #[pyo3(get)]
     is_merge_key: bool,
-    /// The name of the file the node came from, as the cursor's `file` has it.
-    /// All nodes of one file share the string.
-    #[pyo3(get)]
-    file: Option<Py<PyString>>,
+    /// The file the node came from, shared by all its nodes.
+    source_file: Option<Arc<SnapshotFile>>,
     /// The 1-based source line.
     #[pyo3(get)]
     line: u32,
@@ -60,8 +61,47 @@ pub struct YAMLRocksTreeNode {
     end_offset: usize,
 }
 
+/// What the nodes of one file share.
+pub struct SnapshotFile {
+    /// The name, as the cursor's `file` has it. `None` for what is no file.
+    pub name: Option<Py<PyString>>,
+    /// The text the nodes count their offsets from. Kept to turn an offset into
+    /// one in characters, only when that is asked for.
+    pub text: Option<Arc<SourceText>>,
+}
+
+impl YAMLRocksTreeNode {
+    /// The character offset of the byte at `offset` in the node's file.
+    fn in_characters(&self, offset: usize) -> PyResult<usize> {
+        let file = self.source_file.as_ref();
+        match file.and_then(|file| file.text.as_ref()) {
+            Some(text) => Ok(text.char_offset(offset)?),
+            None => Ok(0),
+        }
+    }
+}
+
 #[pymethods]
 impl YAMLRocksTreeNode {
+    /// The name of the file the node came from, as the cursor's `file` has it.
+    #[getter]
+    fn file(&self, py: Python<'_>) -> Option<Py<PyString>> {
+        let name = self.source_file.as_ref()?.name.as_ref()?;
+        Some(name.clone_ref(py))
+    }
+
+    /// The 0-based character offset of the first source character.
+    #[getter]
+    fn char_offset(&self) -> PyResult<usize> {
+        self.in_characters(self.offset)
+    }
+
+    /// The 0-based character offset just past the last source character.
+    #[getter]
+    fn end_char_offset(&self) -> PyResult<usize> {
+        self.in_characters(self.end_offset)
+    }
+
     /// The 1-based `(start_line, start_col, end_line, end_col)` source range,
     /// as [`YAMLRocksNode`] gives it.
     ///
@@ -78,8 +118,7 @@ impl YAMLRocksTreeNode {
 /// position does. The cursor finds `comment_before` from context (the first
 /// key's comments live on its mapping, a sequence item's are split at its dash),
 /// so this walk passes that context down instead of re-resolving a path per
-/// node, which keeps the export linear. `files` holds the name of each file by
-/// `file_id`, `None` for what is no file.
+/// node, which keeps the export linear. `files` holds each file by `file_id`.
 ///
 /// [`YAMLRocksNode`]: super::document::YAMLRocksNode
 pub fn snapshot(
@@ -87,7 +126,7 @@ pub fn snapshot(
     root: &YamlNode,
     schema: Schema,
     resolve_timestamps: bool,
-    files: Vec<Option<Py<PyString>>>,
+    files: Vec<Arc<SnapshotFile>>,
 ) -> PyResult<Py<YAMLRocksTreeNode>> {
     let walk = Walk {
         py,
@@ -112,8 +151,8 @@ struct Walk<'py, 'doc> {
     /// The document's anchors, so an alias key to `<<` reports as the merge
     /// key `to_dict()` merges it as. Indexed only if such a key turns up.
     anchors: AnchorMap<'doc>,
-    /// The name of each file by `file_id`.
-    files: Vec<Option<Py<PyString>>>,
+    /// Each file by `file_id`.
+    files: Vec<Arc<SnapshotFile>>,
 }
 
 impl Walk<'_, '_> {
@@ -194,11 +233,7 @@ impl Walk<'_, '_> {
                     } else {
                         is_written_merge_key(node)
                     },
-                    file: self
-                        .files
-                        .get(node.span.file_id as usize)
-                        .and_then(Option::as_ref)
-                        .map(|name| name.clone_ref(py)),
+                    source_file: self.files.get(node.span.file_id as usize).cloned(),
                     line: node.span.line + 1,
                     column: node.span.column + 1,
                     end_line: node.end_line + 1,

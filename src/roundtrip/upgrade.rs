@@ -20,6 +20,7 @@ use super::ast::{
     IncludedStream, NodeTag, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit::local_modified;
+use super::source_text::FileSources;
 use super::value::assigned_string_style;
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
@@ -475,7 +476,7 @@ fn upgrade_later_documents(stream: &mut IncludedStream, options_schema: Schema) 
 pub fn mark_lenient_only_files_modified(
     nodes: &mut [YamlNode],
     root_source: &str,
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
 ) {
     if !parses_strictly(root_source) {
         for node in nodes.iter_mut() {

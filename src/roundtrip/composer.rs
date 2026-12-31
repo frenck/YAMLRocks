@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
 use crate::decode::{DecodeError, DecodeErrorKind, HandledTags, LoadWarning};
@@ -124,9 +125,9 @@ impl<'input> Composition<'input> {
         })
     }
 
-    /// Each document with its verbatim source slice, which runs up to where
-    /// the next document starts, and where that slice starts in the stream.
-    fn into_documents_with_source(self) -> Result<Vec<(YamlNode, String, usize)>, OutOfMemory> {
+    /// Each document with the range of the stream its verbatim source is, which
+    /// runs up to where the next document starts.
+    fn into_documents_with_source(self) -> Result<Vec<(YamlNode, Range<usize>)>, OutOfMemory> {
         let input = self.state.input;
         // A document without a `---` starts at its first key or dash. The
         // indentation in front of that belongs to it: without it, its first
@@ -147,8 +148,7 @@ impl<'input> Composition<'input> {
             // Each document stands alone here, with its own source to
             // replay, so the text it holds as part of the stream goes.
             node.set_document_text(None);
-            let source = fallible::copy_text(&input[range[0]..range[1]])?;
-            Ok((node, source, range[0]))
+            Ok((node, range[0]..range[1]))
         }))
     }
 }
@@ -349,13 +349,13 @@ fn compose_all_reading(
     Ok(composition.nodes)
 }
 
-/// Compose every document together with its verbatim source slice and where
-/// that starts, which the positions of its nodes do not count from. Boundaries
-/// come from the parser's document/directive events, never from scanning lines.
+/// Compose every document together with the range of `input` its verbatim source
+/// is. Boundaries come from the parser's document/directive events, never from
+/// scanning lines.
 pub fn compose_all_with_source(
     input: &str,
     options: ParseOptions,
-) -> Result<Vec<(YamlNode, String, usize)>, ScanError> {
+) -> Result<Vec<(YamlNode, Range<usize>)>, ScanError> {
     Composer::new(input, 0, options, None)
         .map_err(ScanError::from)?
         .compose(true)

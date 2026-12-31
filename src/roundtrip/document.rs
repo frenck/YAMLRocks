@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,7 +53,9 @@ use super::read::{
 };
 use super::read_files::{LoadCost, ReadFiles};
 use super::restyle;
+use super::source_text::SourceText;
 use super::splice::replace_in_source;
+use super::tree::SnapshotFile;
 use super::value::{
     alias_bomb_error, assigned_scalar, holds_parsed_node, is_ast_merge_key, mapping_has_merge_key,
     own_style, python_to_key_node, python_to_node, OwnStyle, ScalarTarget, ValueTarget,
@@ -210,10 +213,12 @@ fn index_of<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>
 #[derive(Debug, Clone)]
 pub struct YAMLRocksDocument {
     pub nodes: DocumentTree,
-    pub source: Option<String>,
-    /// Where [`source`](Self::source) starts in the text the nodes count their
-    /// offsets from: a document of `loads_all` holds its part of the stream.
-    source_start: usize,
+    /// The text the nodes count their offsets from. For a document of
+    /// `loads_all` that is the whole stream.
+    loaded_text: Option<Arc<SourceText>>,
+    /// The part of [`loaded_text`](Self::loaded_text) this document is, to be
+    /// written back as it was. `None` once that holds a deleted document.
+    own_text: Option<Range<usize>>,
     /// The line break the source ends its lines with, which the document is
     /// written in, also where it is rebuilt. Kept apart from the source,
     /// which deleting a document drops. `None` for a source that mixes them,
@@ -233,7 +238,7 @@ pub struct YAMLRocksDocument {
     /// Original source text of each included file, indexed by `file_id`
     /// (parallel to `file_map`). Lets an unmodified included file re-emit
     /// byte-for-byte on write-back; empty when includes are not used.
-    pub file_sources: Vec<Option<String>>,
+    pub file_sources: Vec<Option<Arc<SourceText>>>,
     /// The canonical include base of the load, the boundary its included files
     /// were read inside of and are written back inside of. `None` when the load
     /// had no include base.
@@ -513,7 +518,7 @@ impl YAMLRocksDocument {
         }
         // The cached source still contains the removed document; drop it so
         // the stream re-emits from the AST instead of replaying verbatim.
-        this.source = None;
+        this.own_text = None;
         Ok(())
     }
 
@@ -870,10 +875,15 @@ impl YAMLRocksDocument {
             return Ok(None);
         };
 
-        let files = (0..self.file_map.len())
+        // Without includes there is no file map, but there is the root.
+        let files = (0..self.file_map.len().max(1))
             .map(|file_id| {
-                let name = self.file_name(file_id as u32)?;
-                Some(PyString::new(py, &name).unbind())
+                let file_id = file_id as u32;
+                let name = self.file_name(file_id);
+                Arc::new(SnapshotFile {
+                    name: name.map(|name| PyString::new(py, &name).unbind()),
+                    text: self.text_of_file(file_id).cloned(),
+                })
             })
             .collect();
         let schema = self.root_schema(root);
@@ -1152,8 +1162,8 @@ impl YAMLRocksDocument {
     pub fn new(nodes: Vec<YamlNode>) -> Self {
         Self {
             nodes: nodes.into(),
-            source: None,
-            source_start: 0,
+            loaded_text: None,
+            own_text: None,
             line_break: None,
             source_ending: None,
             file_map: Vec::new(),
@@ -1188,12 +1198,12 @@ impl YAMLRocksDocument {
     pub fn with_file_map(
         nodes: Vec<YamlNode>,
         file_map: Vec<PathBuf>,
-        file_sources: Vec<Option<String>>,
+        file_sources: Vec<Option<Arc<SourceText>>>,
     ) -> Self {
         Self {
             nodes: nodes.into(),
-            source: None,
-            source_start: 0,
+            loaded_text: None,
+            own_text: None,
             line_break: None,
             source_ending: None,
             file_map,
@@ -1223,19 +1233,46 @@ impl YAMLRocksDocument {
         }
     }
 
-    /// Keep the text the document was read from, which starts at `start` in
-    /// the text its nodes count their offsets from.
+    /// Keep the text the document was read from: the part `own` of `text`, which
+    /// its nodes count their offsets from.
     ///
     /// What the source ends in is copied, and that can be most of a text that
     /// is mainly blank lines: the error is for a copy that does not fit.
-    pub fn with_source(mut self, source: String, start: usize) -> Result<Self, OutOfMemory> {
-        self.line_break = line_break_of(&source);
-        self.source_ending = ending_of(&source, &self.nodes)
+    pub fn with_source(
+        mut self,
+        text: Arc<SourceText>,
+        own: Range<usize>,
+    ) -> Result<Self, OutOfMemory> {
+        let source = &text[own.clone()];
+        self.line_break = line_break_of(source);
+        self.source_ending = ending_of(source, &self.nodes)
             .map(fallible::copy_text)
             .transpose()?;
-        self.source = Some(source);
-        self.source_start = start;
+        self.loaded_text = Some(text);
+        self.own_text = Some(own);
         Ok(self)
+    }
+
+    /// The text the document was read from, or `None` when it no longer stands
+    /// for the document.
+    fn source(&self) -> Option<&str> {
+        self.loaded_text.as_ref()?.get(self.own_text.clone()?)
+    }
+
+    /// The text the nodes of the file `file_id` count their offsets from.
+    fn text_of_file(&self, file_id: u32) -> Option<&Arc<SourceText>> {
+        match file_id {
+            ROOT_FILE_ID => self.loaded_text.as_ref(),
+            file_id => self.file_sources.get(file_id as usize)?.as_ref(),
+        }
+    }
+
+    /// The character offset of the byte at `offset` in the file `file_id`.
+    fn char_offset(&self, file_id: u32, offset: usize) -> Result<usize, OutOfMemory> {
+        match self.text_of_file(file_id) {
+            Some(text) => text.char_offset(offset),
+            None => Ok(0),
+        }
     }
 
     /// The name of the file `file_id` stands for, or `None` when that is no file:
@@ -1262,11 +1299,7 @@ impl YAMLRocksDocument {
         if start == end {
             return None;
         }
-        let (source, source_start) = match node.span.file_id {
-            ROOT_FILE_ID => (self.source.as_ref()?, self.source_start),
-            file_id => (self.file_sources.get(file_id as usize)?.as_ref()?, 0),
-        };
-        source.get(start.checked_sub(source_start)?..end.checked_sub(source_start)?)
+        self.text_of_file(node.span.file_id)?.get(start..end)
     }
 
     /// Keep the empty documents of a stream that has no root, and whether it
@@ -1536,7 +1569,7 @@ impl YAMLRocksDocument {
     /// Deleting a document drops the cached source, and with it that: the
     /// texts were split from the stream as it was loaded.
     fn root_bytes(&self) -> Result<Vec<u8>, OutOfMemory> {
-        let bytes = match &self.source {
+        let bytes = match self.source() {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
                 fallible::copy_bytes(source.as_bytes())?
             }
@@ -1559,7 +1592,8 @@ impl YAMLRocksDocument {
         if self.directive_edited {
             return Ok(None);
         }
-        replace_in_source(&self.nodes, source, self.source_start, self.null_style)
+        let start = self.own_text.as_ref().map_or(0, |own| own.start);
+        replace_in_source(&self.nodes, source, start, self.null_style)
     }
 
     /// The serialized bytes of the root document, always rendered from the
@@ -2493,6 +2527,25 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         Ok(node.end_offset)
+    }
+
+    /// The 0-based character offset of the node's first source character.
+    ///
+    /// With [`end_char_offset`](Self::end_char_offset) this slices the source as
+    /// a Python `str`, where [`offset`](Self::offset) slices its bytes.
+    #[getter]
+    fn char_offset(&self, py: Python<'_>) -> PyResult<usize> {
+        let doc = read_document(self.root.bind(py))?;
+        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        Ok(doc.char_offset(node.span.file_id, node.span.offset)?)
+    }
+
+    /// The 0-based character offset just past the node's last source character.
+    #[getter]
+    fn end_char_offset(&self, py: Python<'_>) -> PyResult<usize> {
+        let doc = read_document(self.root.bind(py))?;
+        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        Ok(doc.char_offset(node.span.file_id, node.end_offset)?)
     }
 
     /// The path of the source file this node came from. `None` when the
@@ -9730,6 +9783,7 @@ mod tests {
     use crate::roundtrip::composer::{compose, compose_stream_with};
     use crate::roundtrip::emit::emit_roundtrip_all_with;
     use crate::roundtrip::key::{KeyId, KeyStep, StepKey};
+    use crate::roundtrip::source_text::SourceText;
 
     /// Remove root `idx` the way `del doc[idx]` does and re-emit the stream.
     fn delete_root(input: &str, idx: usize) -> String {
@@ -9870,7 +9924,7 @@ mod tests {
         let stream = compose_stream_with(input, ParseOptions::default()).unwrap();
 
         YAMLRocksDocument::new(stream.roots)
-            .with_source(input.to_owned(), 0)
+            .with_source(SourceText::new(input.to_owned()), 0..input.len())
             .unwrap()
             .with_rootless_stream(
                 stream.empty_documents,

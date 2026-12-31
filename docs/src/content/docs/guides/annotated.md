@@ -76,6 +76,22 @@ When you need the raw bytes rather than a line/column, the byte offsets
 quotes and all.
 :::
 
+These offsets count bytes, also when you load a `str`. A character like `é` takes
+more than one, so slice the encoded source and decode what you get:
+
+```python
+import yamlrocks
+
+source = "café: 'crème'\n"
+value = yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)["café"]
+
+encoded = source.encode()
+encoded[value.__offset__ : value.__end_offset__].decode()  # "'crème'"
+```
+
+The nodes of [round-trip mode](/guides/round-trip/#slicing-the-source) also have
+their offsets in characters.
+
 ## They behave like the builtins
 
 The whole point of annotated mode is that nothing else changes. A `YAMLRocksAnnotatedDict`

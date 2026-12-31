@@ -6,6 +6,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -24,6 +25,7 @@ use crate::roundtrip::data_rules::DataRules;
 use crate::roundtrip::document::{
     read_document, write_document, YAMLRocksDocument, YAMLRocksDocumentView,
 };
+use crate::roundtrip::source_text::{FileSources, SourceText};
 use crate::roundtrip::{composer, YamlNode};
 use crate::schema::{Budget as SchemaBudget, CheckedSchema};
 
@@ -563,19 +565,22 @@ fn load_documents(
         let documents = composer::compose_all_with_source(&input, parse_options)
             .map_err(|e| errors::parse_error(py, &e, &[]))?;
         let list = PyList::empty(py);
-        for (node, source, source_start) in documents {
+        // The documents share the text of the stream: their positions count from
+        // its start, and one index of its characters serves them all.
+        let stream = SourceText::new(fallible::copy_text(&input)?);
+        for (node, own_text) in documents {
             let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
             prepare_roundtrip_nodes(py, &mut nodes, &options, path, &[])?;
             if options.upgrade && parse_options.lenient_flow_indent {
                 crate::roundtrip::upgrade::mark_lenient_only_files_modified(
                     &mut nodes,
-                    &source,
+                    &stream[own_text.clone()],
                     &[],
                 );
             }
             let doc = YAMLRocksDocument::new(nodes)
-                .with_source(source, source_start)?
+                .with_source(Arc::clone(&stream), own_text)?
                 .with_null_style(options.null_style)
                 .with_double_quotes(options.double_quotes)
                 .with_upgraded(options.upgrade)
@@ -1524,7 +1529,7 @@ fn loads_roundtrip(
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
         .with_root_is_a_file(source.root_path.is_some())
         .with_include_base(include_base)
-        .with_source(input.to_owned(), 0)?
+        .with_source(SourceText::new(input.to_owned()), 0..input.len())?
         .with_rootless_stream(
             rootless.empty_documents,
             rootless.text_without_documents,
@@ -1776,7 +1781,7 @@ fn loads_via_ast(
 fn get_include_changes(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
 ) -> PyResult<(HashMap<PathBuf, Vec<u8>>, SecretEdits)> {
     if doc.file_map.is_empty() {
         return Err(PyValueError::new_err(

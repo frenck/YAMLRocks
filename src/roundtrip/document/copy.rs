@@ -47,6 +47,7 @@ use crate::roundtrip::emit::{collect_secret_uses, written_comments};
 use crate::roundtrip::key::is_collection;
 use crate::roundtrip::read_files::{address, LoadCost, ReadFiles};
 use crate::roundtrip::restyle::{self, StyleContext};
+use crate::roundtrip::source_text::SourceText;
 use crate::roundtrip::value::{
     alias_bomb_error, assigned_null, assigned_scalar, Place, ScalarTarget, ValueTarget,
 };
@@ -87,7 +88,7 @@ pub(crate) struct Landing {
     copied: RefCell<HashMap<u64, Vec<HeadComment>>>,
     /// The files the copied includes read, which the document registers once
     /// the value is written.
-    new_files: RefCell<Vec<(PathBuf, Option<String>)>>,
+    new_files: RefCell<Vec<(PathBuf, Option<Arc<SourceText>>)>>,
     /// Each `secrets.yaml` the document holds secrets of, the copied ones
     /// included. Only looked up to copy a secret of another document.
     secrets: RefCell<Option<SecretsFiles>>,
@@ -1525,7 +1526,7 @@ struct Rebase<'a> {
     written_in: u32,
     /// The file the copy is written in.
     lands_in: u32,
-    new_files: &'a mut Vec<(PathBuf, Option<String>)>,
+    new_files: &'a mut Vec<(PathBuf, Option<Arc<SourceText>>)>,
     /// The ids given to the files so far.
     file_ids: HashMap<u32, u32>,
     /// See [`Landing::secrets`]. Not used within one document, where a secret

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 import reemit
@@ -109,3 +111,19 @@ def test_a_comment_that_needs_the_line_moves_the_collection_below(
 
     assert rebuilt == expected
     assert reemit.data_of(rebuilt) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize("directive", [b"!secret creds", b"!include secrets.yaml"])
+def test_a_directive_behind_an_explicit_key_stays_a_directive(
+    tmp_path: pathlib.Path, directive: bytes
+) -> None:
+    """A `!secret` or `!include` is rebuilt as written, not as the collection it reads."""
+    source = b"? db\n: " + directive + b"\nflow: {k: 1}\n"
+    (tmp_path / "main.yaml").write_bytes(source)
+    (tmp_path / "secrets.yaml").write_bytes(b"? creds\n: user: admin\n  password: x\n")
+    doc = yamlrocks.load(tmp_path / "main.yaml", option=RT | yamlrocks.OPT_INCLUDES)
+
+    doc.node["flow"]["k"].comment = "n"
+
+    expected = source.replace(b"{k: 1}", b"{\n    k: 1 # n\n  }")
+    assert reemit.emit_both_ways(doc) == expected

@@ -1912,7 +1912,9 @@ impl RoundTripEmitter {
     /// one an edit added, and one with something that has no place on that
     /// line, such as an anchor, a tag or comment lines above its first entry.
     fn column_behind_indicator(&self, node: &YamlNode, indent: usize) -> Option<usize> {
-        if !node.compact || !node.is_filled_block_collection() {
+        // What stands for a `!secret` or `!include` is written as that
+        // directive, never as the collection it was read as.
+        if node.source().is_some() || !node.compact || !node.is_filled_block_collection() {
             return None;
         }
         // Two columns in at least: the indicator and a space stand in front.

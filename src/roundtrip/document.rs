@@ -2875,7 +2875,13 @@ impl YAMLRocksNode {
         self.writable()?;
 
         let mut doc = write_document(self.root.bind(py))?;
-        let reading = doc.reading_at(&self.path);
+        let context = written_context(&doc.nodes, &self.path, false, None);
+        let readings = doc
+            .reading_schemas(&self.path, &context)
+            .map(|schema| Reading {
+                schema,
+                resolve_timestamps: doc.resolve_timestamps,
+            });
 
         // A directive's value is written elsewhere: in the file an include
         // read, or as the argument of `!secret`/`!env_var`. Write-back puts an
@@ -2936,7 +2942,7 @@ impl YAMLRocksNode {
         let resolves = alias_resolves(document_root, alias);
         // Read before the undo below, which a failed comparison needs as well.
         let taken = match resolves {
-            true => slot.repeats_a_key(py, document_root, reading),
+            true => slot.repeats_a_key(py, document_root, readings),
             false => Ok(false),
         };
 
@@ -4175,8 +4181,13 @@ impl<'s> PinnedSlot<'s> {
     }
 
     /// Whether the pinned node is a mapping key, an alias, that reads as the key
-    /// of another entry of its mapping.
-    fn repeats_a_key(&self, py: Python<'_>, root: &YamlNode, reading: Reading) -> PyResult<bool> {
+    /// of another entry of its mapping under any of `readings`.
+    fn repeats_a_key(
+        &self,
+        py: Python<'_>,
+        root: &YamlNode,
+        readings: [Reading; 2],
+    ) -> PyResult<bool> {
         let PinnedStep::Key(position) = self.last else {
             return Ok(false);
         };
@@ -4188,7 +4199,12 @@ impl<'s> PinnedSlot<'s> {
 
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let key = resolved(&pairs[position].0, &anchors);
-        other_pair_has_key(py, key, pairs, position, reading, &anchors)
+        for reading in readings {
+            if other_pair_has_key(py, key, pairs, position, reading, &anchors)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Mutable counterpart to [`PinnedSlot::get`].
@@ -6344,7 +6360,8 @@ fn insert_pair(
 ///
 /// It is compared under the schema of the document and that of the file it is
 /// written in (see [`YAMLRocksDocument::reading_schemas`]): with the key twice
-/// under either, that reader would lose one of the two values.
+/// under either, that reader would lose one of the two values. One the mapping
+/// repeats already can be set to itself, which loses nothing new.
 fn refuse_taken_key(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
@@ -6374,7 +6391,9 @@ fn refuse_taken_key(
             schema,
             resolve_timestamps: doc.resolve_timestamps,
         };
-        if other_pair_has_key(py, &new_key, pairs, own, reading, &anchors)? {
+        let is_unchanged = KeyId::of(&new_key, reading)
+            .is_some_and(|identity| identity.matches(resolved(&pairs[own].0, &anchors), reading));
+        if !is_unchanged && other_pair_has_key(py, &new_key, pairs, own, reading, &anchors)? {
             return Err(taken_key_refusal(value));
         }
     }
@@ -6924,13 +6943,16 @@ fn replace_node_at(
     if let Some(id) = item_id_at(document_root, steps) {
         new_val.take_over_item_id(id);
     }
+    // The step to a key is stale once the key is another one, and the
+    // replacement may have to be undone after that.
+    let slot = PinnedSlot::of(document_root, steps).ok_or_else(stale_node)?;
     replace_in_document(
         document_root,
         &doc.file_map,
         new_val,
         styling,
         stale_node,
-        |root| descend_mut(root, steps),
+        |root| slot.get_mut(root),
     )
 }
 

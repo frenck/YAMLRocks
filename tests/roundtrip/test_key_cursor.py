@@ -169,9 +169,9 @@ def test_a_key_only_a_merge_brings_in_is_free() -> None:
     assert doc["b"]["q"] == 2
 
 
-def test_the_key_it_already_is_changes_nothing() -> None:
-    """Setting a key to itself keeps the document unedited, also for a repeated key."""
-    source = b"a: 1\n'a': 2\n"
+@pytest.mark.parametrize("source", [b"a: 1\n", b"a: 1\na: 2\n", b"a: 1\n'a': 2\n"])
+def test_the_key_it_already_is_changes_nothing(source: bytes) -> None:
+    """Setting a key to itself keeps the document as it is, also for a repeated key."""
     doc = yamlrocks.loads(source, option=RT)
 
     doc.node["a"].key.value = "a"
@@ -210,3 +210,39 @@ def test_a_key_becomes_an_alias_only_when_it_stays_unique() -> None:
     del doc["q"]
     doc.node["r"].key.make_alias("x")
     assert doc.to_yaml() == b"a: &x q\n*x : 2\n"
+
+
+def test_a_key_becomes_no_alias_that_repeats_a_key_in_its_own_file(
+    tmp_path: Any,
+) -> None:
+    """`make_alias` compares the keys as the file they are in reads them too."""
+    (tmp_path / "part.yaml").write_bytes(b"%YAML 1.1\n---\na: &x yes\ntrue: 1\nb: 2\n")
+    doc = yamlrocks.loads(
+        b"part: !include part.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="has the key it stands for already"):
+        doc.node["part"]["b"].key.make_alias("x")
+    assert doc["part"]["b"] == 2
+
+
+def test_replacing_a_key_with_an_anchor_in_use_inside_is_refused() -> None:
+    """The alias would lose its anchor, so the document stays as it was."""
+    source = b"? [&x a]\n: 1\nuse: *x\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        doc.node[("a",)].key.value = "b"
+    assert doc.to_yaml() == source
+
+
+def test_replacing_a_key_with_an_unused_anchor_inside() -> None:
+    """An anchor nothing refers to goes with the key it is in."""
+    doc = yamlrocks.loads(b"? [&x a]\n: 1\n", option=RT)
+
+    doc.node[("a",)].key.value = "b"
+
+    assert yamlrocks.loads(doc.to_yaml()) == {"b": 1}
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {"b": 1}

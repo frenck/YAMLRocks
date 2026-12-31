@@ -2361,6 +2361,14 @@ impl YAMLRocksNode {
         if is_own_place(&target) {
             return Ok(());
         }
+        if is_in_key(&self.path) {
+            let index = AnchorIndex::build(std::slice::from_ref(&new_val));
+            if let Some(directive) = directive_in(&new_val, &index, &mut HashSet::new()) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot put {directive} here: it cannot be used in a mapping key"
+                )));
+            }
+        }
 
         let mut guard = write_unchanged(root, revision)?;
         if keep_restated(py, &guard, &self.path, None, &target, &mut new_val)? {
@@ -2378,11 +2386,7 @@ impl YAMLRocksNode {
         if target.landing.is_some() {
             refuse_too_deep_at(&guard, &self.path, &new_val)?;
         }
-        let readings = target.reading_schemas.map(|schema| Reading {
-            schema,
-            resolve_timestamps: guard.resolve_timestamps,
-        });
-        replace_read_by_keys(py, &mut guard, &self.path, readings, |doc| {
+        replace_read_by_keys(py, &mut guard, &self.path, |doc| {
             replace_node_at(doc, &self.path, new_val, own, &target)
         })?;
         finish_landing(&mut guard, &target);
@@ -2881,13 +2885,6 @@ impl YAMLRocksNode {
         self.writable()?;
 
         let mut doc = write_document(self.root.bind(py))?;
-        let context = written_context(&doc.nodes, &self.path, false, None);
-        let readings = doc
-            .reading_schemas(&self.path, &context)
-            .map(|schema| Reading {
-                schema,
-                resolve_timestamps: doc.resolve_timestamps,
-            });
 
         // A directive's value is written elsewhere: in the file an include
         // read, or as the argument of `!secret`/`!env_var`. Write-back puts an
@@ -2924,6 +2921,8 @@ impl YAMLRocksNode {
             )));
         }
 
+        let mappings_reading = mappings_reading(py, &doc, &self.path, true)?;
+
         // The checks above go by the document, but an anchor is scoped to the
         // document of the file it is written in. So make the alias, and undo
         // it when it does not resolve there, or when the anchor or content the
@@ -2934,7 +2933,6 @@ impl YAMLRocksNode {
         let node = slot.get(document_root).ok_or_else(stale_node)?;
         let replaced = edited_nodes(node);
         let before = alias_bindings(document_root, &replaced);
-        let mappings_reading = mappings_reading(py, document_root, steps, readings)?;
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         // YAML gives an alias no properties: `!tag *x` and `&y *x` do not
@@ -2947,18 +2945,22 @@ impl YAMLRocksNode {
         let new_alias = edited_nodes(alias);
         let rebound = first_rebound_alias(document_root, &new_alias, &before);
         let resolves = alias_resolves(document_root, alias);
-        // Kept as results until the undo below, which an error needs as well.
-        let (taken, repeated) = match resolves {
-            true => (
-                slot.repeats_a_key(py, document_root, readings),
-                makes_keys_the_same(py, document_root, &mappings_reading),
-            ),
-            false => (Ok(false), Ok(false)),
+        // Kept as a result until the undo below, which an error needs as well.
+        let repeated = match resolves {
+            true => find_same_keys(py, document_root, &mappings_reading),
+            false => Ok(None),
         };
 
+        // A file with a directive in a key, by an alias too, does not load.
+        let directive = (is_in_key(steps) && resolves)
+            .then(|| {
+                let index = AnchorIndex::build(std::slice::from_ref(&*document_root));
+                directive_in(alias, &index, &mut HashSet::new()).map(str::to_owned)
+            })
+            .flatten();
+
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
-        let repeats = !matches!((&taken, &repeated), (Ok(false), Ok(false)));
-        if rebound.is_some() || !resolves || repeats {
+        if rebound.is_some() || !resolves || directive.is_some() || !matches!(repeated, Ok(None)) {
             node.kind = old_kind;
             node.set_anchor(old_anchor);
             node.set_tag(old_tag);
@@ -2987,15 +2989,23 @@ impl YAMLRocksNode {
                 shown(&name)
             )));
         }
-        if taken? {
+        if let Some(directive) = directive {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot make this key the alias '*{}': the mapping has the key it \
-                 stands for already. Delete or rename the other entry first",
+                "cannot make this node the alias '*{}': that stands for {directive}, which \
+                 cannot be used in a mapping key",
                 shown(&name)
             )));
         }
-        if repeated? {
-            return Err(repeated_key_refusal());
+        match repeated? {
+            None => {}
+            Some(mapping) if mapping.has_the_node_as_key => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot make this key the alias '*{}': the mapping has the key it \
+                     stands for already. Delete or rename the other entry first",
+                    shown(&name)
+                )));
+            }
+            Some(_) => return Err(repeated_key_refusal()),
         }
 
         node.mark_modified();
@@ -4192,33 +4202,6 @@ impl<'s> PinnedSlot<'s> {
                 _ => None,
             },
         }
-    }
-
-    /// Whether the pinned node is a mapping key, an alias, that reads as the key
-    /// of another entry of its mapping under any of `readings`.
-    fn repeats_a_key(
-        &self,
-        py: Python<'_>,
-        root: &YamlNode,
-        readings: [Reading; 2],
-    ) -> PyResult<bool> {
-        let PinnedStep::Key(position) = self.last else {
-            return Ok(false);
-        };
-        let Some(YamlNodeKind::Mapping(pairs)) =
-            descend(root, self.parent).map(|mapping| &mapping.kind)
-        else {
-            return Ok(false);
-        };
-
-        let anchors = build_anchor_map(std::slice::from_ref(root));
-        let key = resolved(&pairs[position].0, &anchors);
-        for reading in readings {
-            if other_pair_has_key(py, key, pairs, position, reading, &anchors)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Mutable counterpart to [`PinnedSlot::get`].
@@ -6437,6 +6420,11 @@ fn other_pair_has_key<'a>(
         }));
     }
     if let Some(identity) = KeyId::of(new_key, reading) {
+        // A new NaN is another object than any the mapping has, and so another
+        // key in Python.
+        if is_nan_key(&identity) {
+            return Ok(false);
+        }
         return Ok(others.any(|key| identity.matches(resolved(key, anchors), reading)));
     }
 
@@ -6473,30 +6461,35 @@ enum Hop {
 struct MappingReading {
     /// Where the mapping is.
     at: Vec<Hop>,
+    /// Whether the node is itself a key of the mapping, not only read by one.
+    has_the_node_as_key: bool,
     /// Which of its keys are the same before the edit (see [`same_keys`]),
     /// under each reading the keys are compared by.
     before: Vec<(Reading, Vec<usize>)>,
 }
 
-/// The mappings below `root` with a key that reads the node at `steps`, so that
-/// an edit of it can make that another key: a collection it is in, and a key
-/// that holds an alias of it, or of something around it. The node itself does
-/// not count. Nearly always empty.
+/// The mappings with a key that reads the node at `path` of `doc`, so that an
+/// edit of it can make that another key: a collection it is in, and a key that
+/// holds an alias of it, or of something around it. The mapping the node is
+/// itself a key of counts when `own` is set. Nearly always empty.
 fn mappings_reading(
     py: Python<'_>,
-    root: &YamlNode,
-    steps: &[PathSeg],
-    readings: [Reading; 2],
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    own: bool,
 ) -> PyResult<Vec<MappingReading>> {
+    let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
+    let root = &split.document[0];
+
     // Without an anchor to refer to or a key around the node, no other place
     // reads it, and the walk of the document is spared.
     let mut node = root;
     let mut is_read_elsewhere = node.anchor().is_some();
-    for (depth, step) in steps.iter().enumerate() {
+    for (depth, step) in split.inner.iter().enumerate() {
         node = child_ref(node, step).ok_or_else(stale_node)?;
-        let is_around = depth + 1 < steps.len();
+        let counts = own || depth + 1 < split.inner.len();
         is_read_elsewhere |=
-            node.anchor().is_some() || (is_around && matches!(step, PathSeg::KeyNode(_)));
+            node.anchor().is_some() || (counts && matches!(step, PathSeg::KeyNode(_)));
     }
     if !is_read_elsewhere {
         return Ok(Vec::new());
@@ -6504,6 +6497,7 @@ fn mappings_reading(
 
     let mut walk = MappingsReadingWalk {
         edited: node,
+        own,
         index: AnchorIndex::build(std::slice::from_ref(root)),
         definitions: HashSet::new(),
         at: Vec::new(),
@@ -6512,15 +6506,30 @@ fn mappings_reading(
     walk.reads_edited(root);
 
     let anchors = build_anchor_map(std::slice::from_ref(root));
+    // An alias is in the file of its anchor, and a key holds no include, so the
+    // file of the node is the one the mappings are written in as well.
+    let context = written_context(&doc.nodes, path, false, None);
+    let mut schemas = doc.reading_schemas(path, &context).to_vec();
+    schemas.dedup();
     walk.found
         .into_iter()
         .map(|at| {
             let pairs = pairs_at(root, &at)?;
-            let before = readings
-                .into_iter()
-                .map(|reading| Ok((reading, same_keys(py, pairs, reading, &anchors)?)))
+            let before = schemas
+                .iter()
+                .map(|&schema| {
+                    let reading = Reading {
+                        schema,
+                        resolve_timestamps: doc.resolve_timestamps,
+                    };
+                    Ok((reading, same_keys(py, pairs, reading, &anchors)?))
+                })
                 .collect::<PyResult<_>>()?;
-            Ok(MappingReading { at, before })
+            Ok(MappingReading {
+                at,
+                has_the_node_as_key: pairs.iter().any(|(key, _)| std::ptr::eq(key, node)),
+                before,
+            })
         })
         .collect()
 }
@@ -6528,6 +6537,8 @@ fn mappings_reading(
 /// The state of the search of [`mappings_reading`].
 struct MappingsReadingWalk<'a> {
     edited: &'a YamlNode,
+    /// Whether the mapping the edited node is a key of counts.
+    own: bool,
     index: AnchorIndex<'a>,
     /// The anchored nodes that read the edited one, met so far. An alias comes
     /// after its definition, so one walk in document order is enough.
@@ -6566,7 +6577,7 @@ impl MappingsReadingWalk<'_> {
                 for (position, (key, value)) in pairs.iter().enumerate() {
                     if self.child_reads_edited(Hop::Key(position), key) {
                         reads = true;
-                        by_a_key |= !std::ptr::eq(key, self.edited);
+                        by_a_key |= self.own || !std::ptr::eq(key, self.edited);
                     }
                     reads |= self.child_reads_edited(Hop::Value(position), value);
                 }
@@ -6592,27 +6603,60 @@ impl MappingsReadingWalk<'_> {
     }
 }
 
+/// The child of `node` that `hop` leads to.
+fn hop_child(node: &YamlNode, hop: Hop) -> Option<&YamlNode> {
+    match (&node.kind, hop) {
+        (YamlNodeKind::Mapping(pairs), Hop::Key(at)) => pairs.get(at).map(|(key, _)| key),
+        (YamlNodeKind::Mapping(pairs), Hop::Value(at)) => pairs.get(at).map(|(_, value)| value),
+        (YamlNodeKind::Sequence(items), Hop::Item(at)) => items.get(at),
+        _ => None,
+    }
+}
+
 /// The entries of the mapping at `hops` below `root`.
 fn pairs_at<'a>(root: &'a YamlNode, hops: &[Hop]) -> PyResult<&'a [(YamlNode, YamlNode)]> {
-    let mut node = root;
-    for hop in hops {
-        node = match (&node.kind, *hop) {
-            (YamlNodeKind::Mapping(pairs), Hop::Key(at)) => pairs.get(at).map(|(key, _)| key),
-            (YamlNodeKind::Mapping(pairs), Hop::Value(at)) => pairs.get(at).map(|(_, value)| value),
-            (YamlNodeKind::Sequence(items), Hop::Item(at)) => items.get(at),
-            _ => None,
-        }
+    let node = hops
+        .iter()
+        .try_fold(root, |node, &hop| hop_child(node, hop))
         .ok_or_else(stale_node)?;
-    }
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => Ok(pairs),
         _ => Err(stale_node()),
     }
 }
 
+/// The tag of a directive in `node`, or in what an alias in it refers to.
+/// `seen` holds the definitions searched already.
+fn directive_in<'a>(
+    node: &'a YamlNode,
+    index: &AnchorIndex<'a>,
+    seen: &mut HashSet<*const YamlNode>,
+) -> Option<&'a str> {
+    if let Some(source) = node.source() {
+        return Some(source.tag.resolved());
+    }
+
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Alias(_) => {
+            let target = index.target(node)?;
+            seen.insert(std::ptr::from_ref(target))
+                .then(|| directive_in(target, index, seen))?
+        }
+        YamlNodeKind::Mapping(pairs) => pairs.iter().find_map(|(key, value)| {
+            directive_in(key, index, seen).or_else(|| directive_in(value, index, seen))
+        }),
+        YamlNodeKind::Sequence(items) => items
+            .iter()
+            .find_map(|item| directive_in(item, index, seen)),
+        _ => None,
+    })
+}
+
 /// For each entry of `pairs`, the position of the first one with the same key.
 /// The keys are read into a `dict` with one cache, as `to_dict()` does, so what
-/// counts as the same key here is what does there. A merge key is no key.
+/// counts as the same key here is what does there. A merge key counts as the text
+/// `<<`, which a lookup finds it by.
 fn same_keys(
     py: Python<'_>,
     pairs: &[(YamlNode, YamlNode)],
@@ -6626,11 +6670,10 @@ fn same_keys(
         .iter()
         .enumerate()
         .map(|(position, (key, _))| {
-            if is_ast_merge_key(key, anchors) {
-                return Ok(position);
-            }
-
-            let key = read_key(py, key, reading, anchors, &mut cache)?;
+            let key = match is_ast_merge_key(key, anchors) {
+                true => PyString::intern(py, "<<").into_any().unbind(),
+                false => read_key(py, key, reading, anchors, &mut cache)?,
+            };
             if let Some(first) = first_uses.get_item(&key)? {
                 return first.extract();
             }
@@ -6640,25 +6683,25 @@ fn same_keys(
         .collect()
 }
 
-/// Whether an edit gave two entries of one of `mappings`, taken before it, the
-/// same key. Entries that had the same key before the edit do not count.
-fn makes_keys_the_same(
+/// The first of `mappings`, taken before an edit, where the edit gave two
+/// entries the same key. Entries that had the same key before do not count.
+fn find_same_keys<'m>(
     py: Python<'_>,
     root: &YamlNode,
-    mappings: &[MappingReading],
-) -> PyResult<bool> {
+    mappings: &'m [MappingReading],
+) -> PyResult<Option<&'m MappingReading>> {
     let anchors = build_anchor_map(std::slice::from_ref(root));
-    for MappingReading { at, before } in mappings {
-        let pairs = pairs_at(root, at)?;
-        for (reading, before) in before {
+    for mapping in mappings {
+        let pairs = pairs_at(root, &mapping.at)?;
+        for (reading, before) in &mapping.before {
             let after = same_keys(py, pairs, *reading, &anchors)?;
             let is_new = |(position, &first): (usize, &usize)| before[position] != before[first];
             if after.iter().enumerate().any(is_new) {
-                return Ok(true);
+                return Ok(Some(mapping));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The error for an edit after which a key that reads the edited node (see
@@ -6695,23 +6738,24 @@ fn replace_read_by_keys(
     py: Python<'_>,
     doc: &mut YAMLRocksDocument,
     path: &[PathSeg],
-    readings: [Reading; 2],
     replace: impl FnOnce(&mut YAMLRocksDocument) -> PyResult<()>,
 ) -> PyResult<()> {
-    let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
-    let root = &split.document[0];
-    let keys = mappings_reading(py, root, split.inner, readings)?;
-    if keys.is_empty() {
+    // `refuse_taken_key` has checked the mapping a renamed key is in.
+    let mappings = mappings_reading(py, doc, path, false)?;
+    if mappings.is_empty() {
         return replace(doc);
     }
 
-    let slot = PinnedSlot::of(root, split.inner).ok_or_else(stale_node)?;
-    let old = slot.get(root).ok_or_else(stale_node)?.clone();
+    let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
+    let index = split.index;
+    let slot = PinnedSlot::of(&split.document[0], split.inner).ok_or_else(stale_node)?;
+    let old = slot.get(&split.document[0]).ok_or_else(stale_node)?.clone();
     replace(doc)?;
 
-    let (root, _) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
-    let repeated = makes_keys_the_same(py, root, &keys);
-    if matches!(repeated, Ok(false)) {
+    // The path is stale after a rename, so the document is found by its index.
+    let root = &mut doc.nodes[index];
+    let repeated = find_same_keys(py, root, &mappings);
+    if matches!(repeated, Ok(None)) {
         return Ok(());
     }
     *slot.get_mut(root).ok_or_else(stale_node)? = old;
@@ -7171,11 +7215,16 @@ fn set_collection_style(
     Ok(())
 }
 
+/// Whether `path` leads to a mapping key, or into one.
+fn is_in_key(path: &[PathSeg]) -> bool {
+    path.iter().any(|step| matches!(step, PathSeg::KeyNode(_)))
+}
+
 /// Fail when `path` leads to a mapping key, or into one: a key with another
 /// `what` (tag, style) can read as another key, or as a key the mapping has
 /// already.
 fn refuse_in_key(path: &[PathSeg], what: &str) -> PyResult<()> {
-    if path.iter().any(|step| matches!(step, PathSeg::KeyNode(_))) {
+    if is_in_key(path) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "cannot change the {what} of a mapping key, or of a node inside one"
         )));

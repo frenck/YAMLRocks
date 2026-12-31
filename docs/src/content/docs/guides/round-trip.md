@@ -1361,6 +1361,9 @@ because it is a collection the node is in (`? [a]`). Setting `value` or calling
 `make_alias` also raises `ValueError` when that would give such a key a name its
 mapping has already.
 
+A key can't hold a directive (`!include`, `!secret`, `!env_var`), and neither can
+an alias in it stand for one. Both raise `ValueError` too.
+
 A cursor or view you took under the old name is stale after a rename, and raises
 `KeyError`. Take a new one under the new name.
 

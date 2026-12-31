@@ -501,3 +501,59 @@ def test_a_key_can_not_be_an_alias_of_its_own_value() -> None:
     with pytest.raises(ValueError, match="must be defined before"):
         doc.node["a"].key.make_alias("x")
     assert doc.to_yaml() == source
+
+
+def test_an_alias_key_made_again_is_no_change() -> None:
+    """A repeated alias key can be made the alias it is already."""
+    source = b"x: &x a\n*x : 1\n*x : 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["a"].key.make_alias("x")
+    assert doc.to_yaml() == source
+
+
+def test_a_key_can_be_renamed_to_a_second_nan() -> None:
+    """Two separate `.nan` keys are two keys in Python, so neither value is lost."""
+    doc = yamlrocks.loads(b".nan: 1\nb: 2\n", option=RT)
+
+    doc.node["b"].key.value = float("nan")
+    assert doc.to_yaml() == b".nan: 1\n.nan: 2\n"
+    assert list(doc.to_dict().values()) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["!include part.yaml", "[{k: !include part.yaml}]", "!secret token"],
+    ids=["include", "inside", "secret"],
+)
+@pytest.mark.parametrize("inside", [False, True], ids=["key", "in_a_key"])
+def test_a_key_is_no_alias_of_a_directive(
+    tmp_path: Any, value: str, inside: bool
+) -> None:
+    """A directive can't be used in a key, so an alias of one is refused there."""
+    (tmp_path / "part.yaml").write_bytes(b"a: 1\n")
+    (tmp_path / "secrets.yaml").write_bytes(b"token: s3cret\n")
+    source = f"part: &x {value}\n? [q]\n: 1\n".encode()
+    options = RT | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+    doc = yamlrocks.loads(source, option=options, include_dir=tmp_path)
+    key = doc.node[("q",)].key
+
+    with pytest.raises(ValueError, match="cannot be used in a mapping key"):
+        (key[0] if inside else key).make_alias("x")
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    "value", ["!include part.yaml", "!secret token"], ids=["include", "secret"]
+)
+def test_a_directive_is_not_copied_into_a_key(tmp_path: Any, value: str) -> None:
+    """A node written as a directive can't be assigned inside a key either."""
+    (tmp_path / "part.yaml").write_bytes(b"a: 1\n")
+    (tmp_path / "secrets.yaml").write_bytes(b"token: s3cret\n")
+    source = f"part: {value}\n? [q]\n: 1\n".encode()
+    options = RT | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+    doc = yamlrocks.loads(source, option=options, include_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="cannot be used in a mapping key"):
+        doc.node[("q",)].key[0].value = doc.node["part"]
+    assert doc.to_yaml() == source

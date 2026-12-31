@@ -1825,10 +1825,27 @@ fn record_place_after_dash(node: &mut YamlNode, dash: Span, input: &str) {
     }
 }
 
+/// Record that the block collection `node`, an explicit key or its value,
+/// opened on the line of its `?` or `:` at `column`, and how far in it stands:
+///
+/// ```yaml
+/// ? - key
+/// : name: value
+///   other: value
+/// ```
+///
+/// The emitter keeps it on that line, as it does behind a dash.
+fn record_place_behind_indicator(node: &mut YamlNode, column: u32, input: &str) {
+    if node.is_filled_block_collection() && !open_their_line(node.span.offset, input) {
+        node.set_indentation(node.span.column.saturating_sub(column));
+        node.compact = true;
+    }
+}
+
 /// Record how far the block or flow collection `node` stands from `column`,
 /// that of the entry it is the key or the value of, or 0 for a document root.
-/// Not for one on the line of its `?` or `:` (`? - a`), which is written below
-/// it.
+/// One on the line of its `?` or `:` (`? - a`) has
+/// [`record_place_behind_indicator`] for that.
 fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
     let is_collection = node.is_filled_block_collection() || node.is_flow_collection();
     if is_collection && open_their_line(node.span.offset, input) {
@@ -3889,6 +3906,9 @@ impl<'input> Composer<'input> {
             // the explicit-key form instead of collapsing it.
             key.explicit_key = explicit.is_some();
             record_indentation(&mut key, column, self.state.input);
+            if !flow && explicit.is_some() {
+                record_place_behind_indicator(&mut key, column, self.state.input);
+            }
             let inline_key_end =
                 inline_key_end.or((key.style == NodeStyle::Flow).then_some(key.end_offset));
 
@@ -3920,6 +3940,9 @@ impl<'input> Composer<'input> {
             record_indentation(&mut value, column, self.state.input);
             if !flow {
                 record_line_indentation(&mut value, column, self.state.input);
+            }
+            if !flow && explicit.is_some() {
+                record_place_behind_indicator(&mut value, column, self.state.input);
             }
 
             self.state.check_key(&key, key_span)?;

@@ -5,10 +5,5 @@
 # byte-for-byte. This is a burn-down list: test_reemits_from_tree fails for a
 # file on it that becomes byte-identical (remove it) and for a file not on it
 # that differs. One ecosystem/repo/path per line, sorted.
-dbt/dbt-core/crates/dbt-cloud-api/openapi-v3.yaml
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/06-remote_packages.input.yaml
 home-assistant/renemarc/.github/stale.yml
-openapi/stripe/latest/openapi.spec3.sdk.yaml
-openapi/stripe/latest/openapi.spec3.yaml
-openapi/stripe/preview/openapi.private_preview.spec3.sdk.yaml
-openapi/stripe/preview/openapi.spec3.sdk.yaml

@@ -1410,8 +1410,8 @@ for key in keys_of(doc.to_tree()):
 ## Slicing the source
 
 Every node knows where it starts and ends in the source, in bytes and in
-characters. Use `offset` and `end_offset` on `bytes`, and `char_offset` and
-`end_char_offset` on a `str`:
+characters. Use `offset` and `end_offset` on the source as UTF-8 `bytes`, and
+`char_offset` and `end_char_offset` on the source as a `str`:
 
 ```python
 import yamlrocks
@@ -1432,13 +1432,16 @@ character on. The nodes `to_tree()` gives have both as well.
 
 Offsets count from the start of the text you loaded, also for the later documents
 of `loads_all`. For a node an `!include` brings in, they count in the file `file`
-names. Slice the text exactly as it was loaded:
+names. For a `!secret` or `!env_var` they are those of the name behind the tag.
+Slice the text exactly as it was loaded:
 
 - Read a file as `str` with `newline=""`. Without it, Python turns `\r\n` into
   `\n`, and every line moves the text one character.
+- A UTF-16 or UTF-32 source is read as text first. Its byte offsets are those of
+  that text as UTF-8, not of the bytes you passed.
 - A byte order mark at the start is a character of the text. Python drops it when
   you decode with `utf-8-sig`, `utf-16` or `utf-32`, so put it back in front
-  (`"\ufeff"`), or use `utf-8`, which keeps it.
+  (`"\ufeff"`). For a UTF-8 source, decoding with `utf-8` keeps it.
 
 :::note[Positions are those of the loaded text]
 An edit does not move them. A value or key an edit wrote is nowhere in that text,

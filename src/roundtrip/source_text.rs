@@ -34,6 +34,7 @@ pub struct SourceText {
 }
 
 impl SourceText {
+    /// Share `text`, without counting its characters yet.
     pub fn new(text: String) -> Arc<Self> {
         Arc::new(Self {
             text,

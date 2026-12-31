@@ -519,6 +519,22 @@ impl YamlNode {
         }
     }
 
+    /// Stand where `other` does in the source, from its start to its end.
+    pub fn take_position_of(&mut self, other: &Self) {
+        self.span = other.span;
+        self.end_offset = other.end_offset;
+        self.end_line = other.end_line;
+        self.end_column = other.end_column;
+    }
+
+    /// Be written in the file `file_id` by an edit: nowhere in its loaded text.
+    pub fn place_without_position(&mut self, file_id: u32) {
+        self.span = Span::new(file_id, 0, 0, 0);
+        self.end_offset = 0;
+        self.end_line = 0;
+        self.end_column = 0;
+    }
+
     /// The extras of this node, allocated on the first write that needs them.
     fn extras_mut(&mut self) -> &mut NodeExtras {
         self.extras.get_or_insert_with(Box::default)

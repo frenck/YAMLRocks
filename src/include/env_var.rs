@@ -45,6 +45,7 @@ impl IncludeResolver {
                     // the file writes again: the variable can be set on the
                     // next load.
                     let mut missing = YamlNode::new(YamlNodeKind::Null, node.span);
+                    missing.take_position_of(node);
                     missing.set_source(Some(Box::new(IncludeSource {
                         copy_id: 0,
                         tag: directive_tag(node, "!env_var"),
@@ -76,6 +77,7 @@ impl IncludeResolver {
             YamlNodeKind::Scalar(value, ScalarStyle::SingleQuoted),
             node.span,
         );
+        resolved.take_position_of(node);
         resolved.set_source(Some(Box::new(IncludeSource {
             copy_id: 0,
             tag: directive_tag(node, "!env_var"),

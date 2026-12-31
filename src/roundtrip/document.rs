@@ -7638,19 +7638,30 @@ fn nesting_depth(node: &YamlNode) -> usize {
 /// or alias is scoped to the file it is written in. Left there, a value
 /// assigned in an included file would take over the root file's anchor
 /// instead of its own file's.
+///
+/// They are not in the text that was loaded, so a copy of a loaded node, which
+/// comes here with the position of its original, loses it.
 fn place_in_file(value: &mut YamlNode, file_id: u32) {
     // Grow the native stack on demand: a value is as deep as the Python object
     // it was built from. See [`crate::stack`].
     crate::stack::guard(|| {
-        // The content of a directive kept in the value is in its own file. A
-        // secret and an environment variable are where the directive is.
+        // The content of a directive kept in the value is in its own file, and
+        // stays where it is there. A secret, an environment variable and what
+        // has no file of its own, like a directory, are where the directive is.
         if let Some(source) = value.source() {
-            if matches!(source.tag.resolved(), "!secret" | "!env_var") {
-                value.span.file_id = file_id;
+            let is_in_place = matches!(source.tag.resolved(), "!secret" | "!env_var");
+            if is_in_place || value.span.file_id == file_id {
+                // One without a serial is no copy but the loaded node, kept
+                // where it was: a cursor on it finds it by its position.
+                if value.serial() == 0 {
+                    value.span.file_id = file_id;
+                } else {
+                    value.place_without_position(file_id);
+                }
             }
             return;
         }
-        value.span.file_id = file_id;
+        value.place_without_position(file_id);
         match &mut value.kind {
             YamlNodeKind::Mapping(pairs) => {
                 for (key, entry) in pairs {

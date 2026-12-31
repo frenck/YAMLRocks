@@ -103,7 +103,8 @@ def test_offsets_count_in_the_included_file(tmp_path):
     (tmp_path / "sub.yaml").write_bytes(sub.encode())
     (tmp_path / "secrets.yaml").write_bytes("ñ: 1\npw: x\n".encode())
     (tmp_path / "main.yaml").write_bytes(main.encode())
-    doc = yamlrocks.load(tmp_path / "main.yaml", option=RT | yamlrocks.OPT_INCLUDES)
+    options = RT | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+    doc = yamlrocks.load(tmp_path / "main.yaml", option=options)
 
     included = doc.node["é"]["z"]
     assert sub[included.char_offset : included.end_char_offset] == "ß"
@@ -111,6 +112,7 @@ def test_offsets_count_in_the_included_file(tmp_path):
 
     # A secret stands where its directive names it.
     secret = doc.node["s"]
+    assert secret.value == "x"
     assert main[secret.char_offset : secret.end_char_offset] == "pw"
 
     texts = {"main.yaml": main, "sub.yaml": sub}
@@ -164,3 +166,91 @@ def test_a_stale_cursor_raises():
         _ = node.char_offset
     with pytest.raises(KeyError):
         _ = node.end_char_offset
+
+
+DIRECTIVES = """\
+é: 1
+s: !secret pw
+l: !secret 'lïst'
+e: !env_var YAMLROCKS_TEXT
+d: !env_var YAMLROCKS_UNSET äö b
+m: !env_var YAMLROCKS_UNSET
+n: !secret nïks
+i: !include_dir_named dïr
+z: end
+"""
+
+
+@pytest.fixture
+def directives(tmp_path, monkeypatch):
+    """Load a text with `DIRECTIVES` resolved, the missing ones as null."""
+    secrets = "# ñ\nother: longer than its name\npw: 'hallo, wörld'\nlïst: [ä, ö]\n"
+    (tmp_path / "secrets.yaml").write_bytes(secrets.encode())
+    (tmp_path / "dïr").mkdir()
+    (tmp_path / "dïr" / "a.yaml").write_bytes("ü: ö\n".encode())
+    monkeypatch.setenv("YAMLROCKS_TEXT", "a longer text than the name")
+    monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)
+    option = (
+        RT
+        | yamlrocks.OPT_INCLUDES
+        | yamlrocks.OPT_SECRETS
+        | yamlrocks.OPT_ENV_VAR
+        | yamlrocks.OPT_SECRET_NOT_FOUND_WARN
+        | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN
+    )
+
+    def load(text):
+        return yamlrocks.loads(text, option=option, include_dir=tmp_path)
+
+    return load
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_a_resolved_directive_stands_where_it_is_written(directives):
+    """Its position covers what is behind the tag, not what it resolved to."""
+    doc = directives(DIRECTIVES)
+    assert doc.node["s"].value == "hallo, wörld"
+    written = {
+        "s": "pw",
+        "l": "'lïst'",
+        "e": "YAMLROCKS_TEXT",
+        "d": "YAMLROCKS_UNSET äö b",
+        "m": "YAMLROCKS_UNSET",
+        "n": "nïks",
+        "i": "dïr",
+        "z": "end",
+    }
+    in_tree = {key.value: value for key, value in doc.to_tree().value}
+    lines = DIRECTIVES.splitlines()
+    for key, text in written.items():
+        for node in (doc.node[key], in_tree[key]):
+            assert DIRECTIVES[node.char_offset : node.end_char_offset] == text
+            cut = DIRECTIVES.encode()[node.offset : node.end_offset]
+            assert cut.decode() == text
+            line, column, end_line, end_column = node.range()
+            assert line == end_line
+            assert lines[line - 1][column - 1 : end_column - 1] == text
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("key", ["s", "l", "e", "d", "i"])
+def test_a_copied_directive_has_no_position(directives, key):
+    """A copy is not in the loaded text, in this document or another one."""
+    source = directives(DIRECTIVES)
+    target = directives("é: 1\nx: 0\n")
+    for doc, place in ((source, "z"), (target, "x")):
+        doc[place] = source.node[key]
+        copy = doc.node[place]
+        assert copy.source_tag == source.node[key].source_tag
+        assert (copy.char_offset, copy.end_char_offset) == (0, 0)
+        assert (copy.offset, copy.end_offset) == (0, 0)
+        assert copy.range() == (1, 1, 1, 1)
+
+
+def test_a_detached_alias_has_no_position():
+    """The copy an alias becomes is not where its anchor is defined."""
+    doc = yamlrocks.loads("é: &a [ü, ö]\nb: *a\n", option=RT)
+    copy = doc.node["b"].detach()
+    for node in (copy, copy[1]):
+        assert (node.offset, node.end_offset) == (0, 0)
+        assert (node.char_offset, node.end_char_offset) == (0, 0)

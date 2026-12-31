@@ -4449,7 +4449,7 @@ impl SecretUse<'_> {
     /// place of its `!secret` is that of `loaded` again.
     pub fn in_place_of(&self, loaded: &YamlNode) -> YamlNode {
         let mut value = self.content.to_root();
-        value.span = loaded.span;
+        value.take_position_of(loaded);
         value.set_serial(0);
         value.set_anchor(loaded.anchor().map(str::to_owned));
         value.set_starts_below_introducer(loaded.starts_below_introducer());

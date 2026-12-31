@@ -618,7 +618,9 @@ impl IncludeResolver {
         } else {
             // An empty included file normalizes to an empty mapping, matching
             // annotatedyaml (a missing value is configuration absence, not null).
-            YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span)
+            let mut empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+            empty.take_position_of(node);
+            empty
         };
 
         // Only the first document is read. The rest are kept as written, so
@@ -667,7 +669,8 @@ impl IncludeResolver {
             // `!include` normalization rather than a bare null.
             let rootless_text = file.rootless_text;
             let (value, stream) = file.documents.into_iter().next().unwrap_or_else(|| {
-                let empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+                let mut empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+                empty.take_position_of(node);
                 let stream = IncludedStream {
                     rootless_text,
                     ..IncludedStream::default()
@@ -1954,6 +1957,7 @@ impl DirectoryTarget {
         };
 
         let mut node = YamlNode::new(content, directive.span);
+        node.take_position_of(directive);
         node.set_source(Some(Box::new(IncludeSource {
             copy_id: 0,
             tag: directive_tag(directive, self.form.directive()),

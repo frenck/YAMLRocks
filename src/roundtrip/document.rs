@@ -2361,21 +2361,13 @@ impl YAMLRocksNode {
         if is_own_place(&target) {
             return Ok(());
         }
-        if is_in_key(&self.path) {
-            let index = AnchorIndex::build(std::slice::from_ref(&new_val));
-            if let Some(directive) = directive_in(&new_val, &index, &mut HashSet::new()) {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "cannot put {directive} here: it cannot be used in a mapping key"
-                )));
-            }
-        }
 
         let mut guard = write_unchanged(root, revision)?;
         if keep_restated(py, &guard, &self.path, None, &target, &mut new_val)? {
             return Ok(());
         }
         let own = if is_key {
-            refuse_taken_key(py, &guard, &self.path, value, &new_val, &target)?;
+            refuse_taken_key(&guard, &self.path, value, &new_val, &target)?;
             // A key takes over quotes, but no block style.
             own.filter(|_| {
                 resolve_path(&guard.nodes, &self.path).is_some_and(|key| !is_block_scalar(key))
@@ -2386,9 +2378,17 @@ impl YAMLRocksNode {
         if target.landing.is_some() {
             refuse_too_deep_at(&guard, &self.path, &new_val)?;
         }
-        replace_read_by_keys(py, &mut guard, &self.path, |doc| {
+        // `refuse_taken_key` has compared a scalar key with its mapping already,
+        // without reading all of it.
+        let compare_own = is_key && is_collection(&new_val);
+        let conflict = replace_read_by_keys(py, &mut guard, &self.path, compare_own, |doc| {
             replace_node_at(doc, &self.path, new_val, own, &target)
         })?;
+        match conflict {
+            None => {}
+            Some(KeyConflict::OwnKey) => return Err(taken_key_refusal(value)),
+            Some(conflict) => return Err(conflict.refusal()),
+        }
         finish_landing(&mut guard, &target);
         Ok(())
     }
@@ -2946,21 +2946,13 @@ impl YAMLRocksNode {
         let rebound = first_rebound_alias(document_root, &new_alias, &before);
         let resolves = alias_resolves(document_root, alias);
         // Kept as a result until the undo below, which an error needs as well.
-        let repeated = match resolves {
-            true => find_same_keys(py, document_root, &mappings_reading),
+        let conflict = match resolves {
+            true => find_key_conflict(py, document_root, &mappings_reading),
             false => Ok(None),
         };
 
-        // A file with a directive in a key, by an alias too, does not load.
-        let directive = (is_in_key(steps) && resolves)
-            .then(|| {
-                let index = AnchorIndex::build(std::slice::from_ref(&*document_root));
-                directive_in(alias, &index, &mut HashSet::new()).map(str::to_owned)
-            })
-            .flatten();
-
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
-        if rebound.is_some() || !resolves || directive.is_some() || !matches!(repeated, Ok(None)) {
+        if rebound.is_some() || !resolves || !matches!(conflict, Ok(None)) {
             node.kind = old_kind;
             node.set_anchor(old_anchor);
             node.set_tag(old_tag);
@@ -2989,23 +2981,16 @@ impl YAMLRocksNode {
                 shown(&name)
             )));
         }
-        if let Some(directive) = directive {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot make this node the alias '*{}': that stands for {directive}, which \
-                 cannot be used in a mapping key",
-                shown(&name)
-            )));
-        }
-        match repeated? {
+        match conflict? {
             None => {}
-            Some(mapping) if mapping.has_the_node_as_key => {
+            Some(KeyConflict::OwnKey) => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "cannot make this key the alias '*{}': the mapping has the key it \
                      stands for already. Delete or rename the other entry first",
                     shown(&name)
                 )));
             }
-            Some(_) => return Err(repeated_key_refusal()),
+            Some(conflict) => return Err(conflict.refusal()),
         }
 
         node.mark_modified();
@@ -6351,8 +6336,9 @@ fn insert_pair(
     Ok(())
 }
 
-/// Fail when `new_key`, about to take the place of the key node at `path` of
-/// `doc`, is the key of another entry of its mapping. `value` is what it was
+/// Fail when the scalar `new_key`, about to take the place of the key node at
+/// `path` of `doc`, is the key of another entry of its mapping. A collection is
+/// compared after the edit instead (see [`mappings_reading`]). `value` is what it was
 /// converted from.
 ///
 /// It is compared under the schema of the document and that of the file it is
@@ -6360,7 +6346,6 @@ fn insert_pair(
 /// under either, that reader would lose one of the two values. One the mapping
 /// repeats already can be set to itself, which loses nothing new.
 fn refuse_taken_key(
-    py: Python<'_>,
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
     value: &Bound<'_, PyAny>,
@@ -6390,23 +6375,22 @@ fn refuse_taken_key(
         };
         let is_unchanged = KeyId::of(&new_key, reading)
             .is_some_and(|identity| identity.matches(resolved(&pairs[own].0, &anchors), reading));
-        if !is_unchanged && other_pair_has_key(py, &new_key, pairs, own, reading, &anchors)? {
+        if !is_unchanged && other_pair_has_key(&new_key, pairs, own, reading, &anchors) {
             return Err(taken_key_refusal(value));
         }
     }
     Ok(())
 }
 
-/// Whether an entry of `pairs` other than the one at `own` has the key
-/// `new_key`, as `to_dict()` compares them.
+/// Whether an entry of `pairs` other than the one at `own` has the scalar
+/// `new_key` as its key, as `to_dict()` compares them.
 fn other_pair_has_key<'a>(
-    py: Python<'_>,
     new_key: &YamlNode,
     pairs: &'a [(YamlNode, YamlNode)],
     own: usize,
     reading: Reading,
     anchors: &AnchorMap<'a>,
-) -> PyResult<bool> {
+) -> bool {
     let mut others = pairs
         .iter()
         .enumerate()
@@ -6415,34 +6399,16 @@ fn other_pair_has_key<'a>(
 
     // The text `<<` leads to a merge key too, as it does in a lookup.
     if matches!(&new_key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") {
-        return Ok(others.any(|key| {
+        return others.any(|key| {
             is_ast_merge_key(key, anchors) || reads_as_str(resolved(key, anchors), "<<", reading)
-        }));
-    }
-    if let Some(identity) = KeyId::of(new_key, reading) {
-        // A new NaN is another object than any the mapping has, and so another
-        // key in Python.
-        if is_nan_key(&identity) {
-            return Ok(false);
-        }
-        return Ok(others.any(|key| identity.matches(resolved(key, anchors), reading)));
+        });
     }
 
-    // Collection keys are compared as the built-in tuples they read as, which
-    // runs no code of the caller's. They share a cache, as in `to_dict()`: two
-    // aliases of one `.nan` are the same object there, and so the same key.
-    anchors.start_read();
-    let mut cache = ObjectCache::new();
-    let wanted = read_key(py, new_key, reading, anchors, &mut cache)?;
-    for key in others.filter(|key| key_is_collection(key, anchors)) {
-        if read_key(py, key, reading, anchors, &mut cache)?
-            .bind(py)
-            .eq(&wanted)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // A new NaN is another object than any the mapping has, and so another key
+    // in Python.
+    KeyId::of(new_key, reading)
+        .filter(|identity| !is_nan_key(identity))
+        .is_some_and(|identity| others.any(|key| identity.matches(resolved(key, anchors), reading)))
 }
 
 /// One step down the tree by position, which an edit of the node below leaves
@@ -6461,11 +6427,42 @@ enum Hop {
 struct MappingReading {
     /// Where the mapping is.
     at: Vec<Hop>,
-    /// Whether the node is itself a key of the mapping, not only read by one.
+    /// Whether the node is itself a key of the mapping, and compared as one.
     has_the_node_as_key: bool,
     /// Which of its keys are the same before the edit (see [`same_keys`]),
     /// under each reading the keys are compared by.
     before: Vec<(Reading, Vec<usize>)>,
+    /// Whether a key held a directive before the edit (see [`directive_in`]).
+    /// No load gives one, but an edit that is not checked here can.
+    held_a_directive: bool,
+}
+
+/// What is wrong with a mapping key after an edit.
+enum KeyConflict {
+    /// The node is itself a key, and is one its mapping has already.
+    OwnKey,
+    /// A key that reads the node is one its mapping has already.
+    KeyReading,
+    /// A key that reads the node holds this directive, which does not load.
+    Directive(String),
+}
+
+impl KeyConflict {
+    /// The error that refuses the edit.
+    fn refusal(&self) -> PyErr {
+        pyo3::exceptions::PyValueError::new_err(match self {
+            Self::OwnKey | Self::KeyReading => {
+                "cannot change this node: a mapping key that contains it or refers to it \
+                 would become one the mapping has already. Delete or rename the other entry \
+                 first"
+                    .to_owned()
+            }
+            Self::Directive(tag) => format!(
+                "cannot change this node: a mapping key that contains it or refers to it \
+                 would hold {tag}, which cannot be used in a mapping key"
+            ),
+        })
+    }
 }
 
 /// The mappings with a key that reads the node at `path` of `doc`, so that an
@@ -6505,6 +6502,7 @@ fn mappings_reading(
     };
     walk.reads_edited(root);
 
+    let index = AnchorIndex::build(std::slice::from_ref(root));
     let anchors = build_anchor_map(std::slice::from_ref(root));
     // An alias is in the file of its anchor, and a key holds no include, so the
     // file of the node is the one the mappings are written in as well.
@@ -6527,8 +6525,9 @@ fn mappings_reading(
                 .collect::<PyResult<_>>()?;
             Ok(MappingReading {
                 at,
-                has_the_node_as_key: pairs.iter().any(|(key, _)| std::ptr::eq(key, node)),
+                has_the_node_as_key: own && pairs.iter().any(|(key, _)| std::ptr::eq(key, node)),
                 before,
+                held_a_directive: directive_in_keys(pairs, &index).is_some(),
             })
         })
         .collect()
@@ -6653,10 +6652,20 @@ fn directive_in<'a>(
     })
 }
 
+/// The tag of a directive in a key of `pairs` (see [`directive_in`]).
+fn directive_in_keys<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
+    index: &AnchorIndex<'a>,
+) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    pairs
+        .iter()
+        .find_map(|(key, _)| directive_in(key, index, &mut seen))
+}
+
 /// For each entry of `pairs`, the position of the first one with the same key.
 /// The keys are read into a `dict` with one cache, as `to_dict()` does, so what
-/// counts as the same key here is what does there. A merge key counts as the text
-/// `<<`, which a lookup finds it by.
+/// counts as the same key here is what does there. A merge key is no key.
 fn same_keys(
     py: Python<'_>,
     pairs: &[(YamlNode, YamlNode)],
@@ -6670,10 +6679,11 @@ fn same_keys(
         .iter()
         .enumerate()
         .map(|(position, (key, _))| {
-            let key = match is_ast_merge_key(key, anchors) {
-                true => PyString::intern(py, "<<").into_any().unbind(),
-                false => read_key(py, key, reading, anchors, &mut cache)?,
-            };
+            if is_ast_merge_key(key, anchors) {
+                return Ok(position);
+            }
+
+            let key = read_key(py, key, reading, anchors, &mut cache)?;
             if let Some(first) = first_uses.get_item(&key)? {
                 return first.extract();
             }
@@ -6683,34 +6693,40 @@ fn same_keys(
         .collect()
 }
 
-/// The first of `mappings`, taken before an edit, where the edit gave two
-/// entries the same key. Entries that had the same key before do not count.
-fn find_same_keys<'m>(
+/// What an edit broke in the keys of `mappings`, taken before it: two entries
+/// have the same key now, or a key holds a directive. What was so before the
+/// edit does not count.
+fn find_key_conflict(
     py: Python<'_>,
     root: &YamlNode,
-    mappings: &'m [MappingReading],
-) -> PyResult<Option<&'m MappingReading>> {
+    mappings: &[MappingReading],
+) -> PyResult<Option<KeyConflict>> {
+    if mappings.is_empty() {
+        return Ok(None);
+    }
+
+    let index = AnchorIndex::build(std::slice::from_ref(root));
     let anchors = build_anchor_map(std::slice::from_ref(root));
     for mapping in mappings {
         let pairs = pairs_at(root, &mapping.at)?;
+        if !mapping.held_a_directive {
+            if let Some(tag) = directive_in_keys(pairs, &index) {
+                return Ok(Some(KeyConflict::Directive(tag.to_owned())));
+            }
+        }
+
         for (reading, before) in &mapping.before {
             let after = same_keys(py, pairs, *reading, &anchors)?;
             let is_new = |(position, &first): (usize, &usize)| before[position] != before[first];
             if after.iter().enumerate().any(is_new) {
-                return Ok(Some(mapping));
+                return Ok(Some(match mapping.has_the_node_as_key {
+                    true => KeyConflict::OwnKey,
+                    false => KeyConflict::KeyReading,
+                }));
             }
         }
     }
     Ok(None)
-}
-
-/// The error for an edit after which a key that reads the edited node (see
-/// [`mappings_reading`]) is one its mapping has already.
-fn repeated_key_refusal() -> PyErr {
-    pyo3::exceptions::PyValueError::new_err(
-        "cannot change this node: a mapping key that contains it or refers to it would \
-         become one the mapping has already. Delete or rename the other entry first",
-    )
 }
 
 /// The mapping key `key` as `to_dict()` reads it, for a comparison.
@@ -6731,19 +6747,19 @@ fn read_key(
     )
 }
 
-/// Run `replace`, which replaces the node at `path` of `doc`. When that makes a
-/// mapping key that reads the node one its mapping has already, it is undone
-/// and refused.
+/// Run `replace`, which replaces the node at `path` of `doc`. When that breaks
+/// a mapping key that reads the node, it is undone, and the conflict returned.
+/// The node counts as such a key itself when `own` is set.
 fn replace_read_by_keys(
     py: Python<'_>,
     doc: &mut YAMLRocksDocument,
     path: &[PathSeg],
+    own: bool,
     replace: impl FnOnce(&mut YAMLRocksDocument) -> PyResult<()>,
-) -> PyResult<()> {
-    // `refuse_taken_key` has checked the mapping a renamed key is in.
-    let mappings = mappings_reading(py, doc, path, false)?;
+) -> PyResult<Option<KeyConflict>> {
+    let mappings = mappings_reading(py, doc, path, own)?;
     if mappings.is_empty() {
-        return replace(doc);
+        return replace(doc).map(|()| None);
     }
 
     let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
@@ -6754,13 +6770,11 @@ fn replace_read_by_keys(
 
     // The path is stale after a rename, so the document is found by its index.
     let root = &mut doc.nodes[index];
-    let repeated = find_same_keys(py, root, &mappings);
-    if matches!(repeated, Ok(None)) {
-        return Ok(());
+    let conflict = find_key_conflict(py, root, &mappings);
+    if !matches!(conflict, Ok(None)) {
+        *slot.get_mut(root).ok_or_else(stale_node)? = old;
     }
-    *slot.get_mut(root).ok_or_else(stale_node)? = old;
-    repeated?;
-    Err(repeated_key_refusal())
+    conflict
 }
 
 /// The error for renaming a key to `key`, which another entry of the mapping
@@ -7215,16 +7229,11 @@ fn set_collection_style(
     Ok(())
 }
 
-/// Whether `path` leads to a mapping key, or into one.
-fn is_in_key(path: &[PathSeg]) -> bool {
-    path.iter().any(|step| matches!(step, PathSeg::KeyNode(_)))
-}
-
 /// Fail when `path` leads to a mapping key, or into one: a key with another
 /// `what` (tag, style) can read as another key, or as a key the mapping has
 /// already.
 fn refuse_in_key(path: &[PathSeg], what: &str) -> PyResult<()> {
-    if is_in_key(path) {
+    if path.iter().any(|step| matches!(step, PathSeg::KeyNode(_))) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "cannot change the {what} of a mapping key, or of a node inside one"
         )));

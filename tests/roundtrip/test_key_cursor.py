@@ -557,3 +557,54 @@ def test_a_directive_is_not_copied_into_a_key(tmp_path: Any, value: str) -> None
     with pytest.raises(ValueError, match="cannot be used in a mapping key"):
         doc.node[("q",)].key[0].value = doc.node["part"]
     assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "copied"),
+    [
+        pytest.param(
+            "x: &x !secret token\nfrom: *x\n? [q]\n: 1\n", None, "from", id="alias"
+        ),
+        pytest.param(
+            "from: !secret token\nbase: &b [a]\n? *b\n: 1\n",
+            "base",
+            "from",
+            id="anchor",
+        ),
+    ],
+)
+def test_a_directive_does_not_reach_a_key_through_an_alias(
+    tmp_path: Any, source: str, path: str | None, copied: str
+) -> None:
+    """What an alias stands for counts as well, on either side of the edit."""
+    (tmp_path / "secrets.yaml").write_bytes(b"token: s3cret\n")
+    options = RT | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+    doc = yamlrocks.loads(source.encode(), option=options, include_dir=tmp_path)
+    container = doc.node[("q",)].key if path is None else doc.node[path]
+
+    with pytest.raises(ValueError, match="cannot be used in a mapping key"):
+        container[0].value = doc.node[copied]
+    assert doc.to_yaml() == source.encode()
+
+
+def test_a_merge_key_does_not_become_a_repeated_key() -> None:
+    """A merge key is no key named `<<`, so turning it into one is a new repeat."""
+    source = b'k: &x <<\nn: {*x : {a: 1}, "<<": 2}\n'
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
+        doc.node["k"].value = "<<"
+    assert doc.to_yaml() == source
+
+
+def test_a_repeated_collection_key_can_be_set_to_itself() -> None:
+    """Setting a collection key to what it is makes no new repeated key."""
+    source = b"? [a]\n: 1\n? [a]\n: 2\n? [b]\n: 3\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node[("a",)].key.value = ["a"]
+    assert yamlrocks.loads(doc.to_yaml()) == {("a",): 2, ("b",): 3}
+
+    with pytest.raises(ValueError, match="cannot rename this key"):
+        doc.node[("a",)].key.value = ["b"]
+    assert yamlrocks.loads(doc.to_yaml()) == {("a",): 2, ("b",): 3}

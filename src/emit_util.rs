@@ -303,7 +303,7 @@ pub(crate) fn push_block_scalar_header(
 /// Whether a block scalar body needs an explicit indentation indicator: its
 /// first line with content starts with a space. Leading empty lines are
 /// written without any spaces, so they never take part in the detection.
-fn needs_indentation_indicator(body: &str) -> bool {
+pub(crate) fn needs_indentation_indicator(body: &str) -> bool {
     body.trim_start_matches('\n').starts_with(' ')
 }
 

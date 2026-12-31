@@ -2281,6 +2281,26 @@ pub struct YAMLRocksNode {
 }
 
 impl YAMLRocksNode {
+    /// Fail on a key that is the name of a file: `!include_dir_named` makes its
+    /// keys from the files it reads, so there is nowhere to write a change.
+    fn refuse_file_name_key(&self, py: Python<'_>) -> PyResult<()> {
+        let Some((PathSeg::KeyNode(_), mapping)) = self.path.split_last() else {
+            return Ok(());
+        };
+        let doc = read_document(self.root.bind(py))?;
+        let is_file_name = resolve_path(&doc.nodes, mapping)
+            .and_then(YamlNode::source)
+            .and_then(|source| source.content_source().directory())
+            .is_some_and(|directory| directory.form == DirectoryForm::Named);
+        match is_file_name {
+            true => Err(pyo3::exceptions::PyValueError::new_err(
+                "cannot change this key: it is the name of a file that \
+                 '!include_dir_named' read. Rename the file instead",
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// A cursor at `path` of `root`, reached without a merge key.
     fn at(root: Py<YAMLRocksDocument>, path: Vec<PathSeg>) -> Self {
         Self {
@@ -2327,6 +2347,7 @@ impl YAMLRocksNode {
     #[setter]
     fn set_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         let root = self.root.bind(py);
         let (revision, target) = {
@@ -2509,6 +2530,7 @@ impl YAMLRocksNode {
     #[setter]
     fn set_comment(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         let text = inline_comment_text(text)?;
         let mut doc = write_document(self.root.bind(py))?;
@@ -2560,6 +2582,7 @@ impl YAMLRocksNode {
     #[setter]
     fn set_comment_before(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         let own = head_is_own(&self.path);
         let mut doc = write_document(self.root.bind(py))?;
@@ -2676,6 +2699,7 @@ impl YAMLRocksNode {
     #[setter]
     fn set_comment_after(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         let setting = text.is_some();
         let foot = split_comment_lines(text, "comment_after")?;
@@ -2750,6 +2774,7 @@ impl YAMLRocksNode {
     #[setter]
     fn set_anchor(&self, py: Python<'_>, name: Option<String>) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         if name.as_deref() == Some("") {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2883,6 +2908,7 @@ impl YAMLRocksNode {
     /// `!secret`, `!env_var`) is refused: replace or remove the directive first.
     fn make_alias(&self, py: Python<'_>, name: String) -> PyResult<()> {
         self.writable()?;
+        self.refuse_file_name_key(py)?;
 
         let mut doc = write_document(self.root.bind(py))?;
 
@@ -6431,10 +6457,19 @@ struct MappingReading {
     has_the_node_as_key: bool,
     /// Which of its keys are the same before the edit (see [`same_keys`]),
     /// under each reading the keys are compared by.
-    before: Vec<(Reading, Vec<usize>)>,
+    before: Vec<(Reading, Vec<SameKey>)>,
     /// Whether a key held a directive before the edit (see [`directive_in`]).
     /// No load gives one, but an edit that is not checked here can.
     held_a_directive: bool,
+}
+
+/// Which key an entry of a mapping has, next to the other entries.
+#[derive(Clone, Copy, PartialEq)]
+struct SameKey {
+    /// The position of the entry that stands for all with this key.
+    first: usize,
+    /// Whether it is a merge key (`<<`), which an edit can turn into a key.
+    merges: bool,
 }
 
 /// What is wrong with a mapping key after an edit.
@@ -6663,34 +6698,75 @@ fn directive_in_keys<'a>(
         .find_map(|(key, _)| directive_in(key, index, &mut seen))
 }
 
-/// For each entry of `pairs`, the position of the first one with the same key.
+/// For each entry of `pairs`, which key it has.
 /// The keys are read into a `dict` with one cache, as `to_dict()` does, so what
-/// counts as the same key here is what does there. A merge key is no key.
-fn same_keys(
+/// counts as the same key here is what does there. A merge key is no
+/// key, but what does not merge is kept under a literal `<<`, so with one of
+/// those in the mapping it has the same key.
+fn same_keys<'a>(
     py: Python<'_>,
-    pairs: &[(YamlNode, YamlNode)],
+    pairs: &'a [(YamlNode, YamlNode)],
     reading: Reading,
-    anchors: &AnchorMap<'_>,
-) -> PyResult<Vec<usize>> {
+    anchors: &AnchorMap<'a>,
+) -> PyResult<Vec<SameKey>> {
     anchors.start_read();
     let mut cache = ObjectCache::new();
     let first_uses = PyDict::new(py);
-    pairs
-        .iter()
-        .enumerate()
-        .map(|(position, (key, _))| {
-            if is_ast_merge_key(key, anchors) {
-                return Ok(position);
+    let mut leftovers = Vec::new();
+    let mut same = Vec::with_capacity(pairs.len());
+    for (position, (key, value)) in pairs.iter().enumerate() {
+        if is_ast_merge_key(key, anchors) {
+            if !merges_whole(value, anchors, &mut HashSet::new()) {
+                leftovers.push(position);
             }
+            same.push(SameKey {
+                first: position,
+                merges: true,
+            });
+            continue;
+        }
 
-            let key = read_key(py, key, reading, anchors, &mut cache)?;
-            if let Some(first) = first_uses.get_item(&key)? {
-                return first.extract();
+        let key = read_key(py, key, reading, anchors, &mut cache)?;
+        let first = match first_uses.get_item(&key)? {
+            Some(first) => first.extract()?,
+            None => {
+                first_uses.set_item(&key, position)?;
+                position
             }
-            first_uses.set_item(&key, position)?;
-            Ok(position)
-        })
-        .collect()
+        };
+        same.push(SameKey {
+            first,
+            merges: false,
+        });
+    }
+
+    // Leftovers alone go into one list together, which loses none of them.
+    if let Some(literal) = first_uses.get_item("<<")? {
+        let literal = literal.extract()?;
+        for position in leftovers {
+            same[position].first = literal;
+        }
+    }
+    Ok(same)
+}
+
+/// Whether all of `value`, the value of a merge key, merges: a mapping, or a
+/// list of those. `seen` holds the nodes found to merge already.
+fn merges_whole<'a>(
+    value: &'a YamlNode,
+    anchors: &AnchorMap<'a>,
+    seen: &mut HashSet<*const YamlNode>,
+) -> bool {
+    let value = resolved(value, anchors);
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| match &value.kind {
+        YamlNodeKind::Mapping(_) => true,
+        YamlNodeKind::Sequence(items) => {
+            !seen.insert(std::ptr::from_ref(value))
+                || items.iter().all(|item| merges_whole(item, anchors, seen))
+        }
+        _ => false,
+    })
 }
 
 /// What an edit broke in the keys of `mappings`, taken before it: two entries
@@ -6717,7 +6793,16 @@ fn find_key_conflict(
 
         for (reading, before) in &mapping.before {
             let after = same_keys(py, pairs, *reading, &anchors)?;
-            let is_new = |(position, &first): (usize, &usize)| before[position] != before[first];
+            // Two entries have the same key now, and did not before: they were
+            // told apart, or one of them was a merge key and is not anymore, or
+            // the other way around.
+            let is_new = |(position, now): (usize, &SameKey)| {
+                let first = now.first;
+                let was_same = before[position].first == before[first].first
+                    && before[position].merges == now.merges
+                    && before[first].merges == after[first].merges;
+                first != position && !was_same
+            };
             if after.iter().enumerate().any(is_new) {
                 return Ok(Some(match mapping.has_the_node_as_key {
                     true => KeyConflict::OwnKey,

@@ -1364,6 +1364,9 @@ mapping has already.
 A key can't hold a directive (`!include`, `!secret`, `!env_var`), and neither can
 an alias in it stand for one. Both raise `ValueError` too.
 
+The keys `!include_dir_named` gives are the names of the files it read. They can't
+be changed here: rename the file instead.
+
 A cursor or view you took under the old name is stale after a rename, and raises
 `KeyError`. Take a new one under the new name.
 

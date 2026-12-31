@@ -608,3 +608,51 @@ def test_a_repeated_collection_key_can_be_set_to_itself() -> None:
     with pytest.raises(ValueError, match="cannot rename this key"):
         doc.node[("a",)].key.value = ["b"]
     assert yamlrocks.loads(doc.to_yaml()) == {("a",): 2, ("b",): 3}
+
+
+def test_a_literal_merge_key_does_not_replace_what_did_not_merge() -> None:
+    """A value a merge key can't merge is kept under `<<`, so that key is taken."""
+    source = b"x: &x a\nn: {*x : 1, <<: 2}\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
+        doc.node["x"].value = "<<"
+    assert doc.to_yaml() == source
+
+
+def test_a_literal_merge_key_next_to_a_merge_is_allowed() -> None:
+    """A mapping that merges leaves nothing under `<<`, so that key is free."""
+    doc = yamlrocks.loads(b"x: &x a\nn: {*x : 1, <<: {b: 2}}\n", option=RT)
+
+    doc.node["x"].value = "<<"
+    assert doc.to_dict()["n"] == {"<<": 1, "b": 2}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda key: setattr(key, "value", "two"), id="value"),
+        pytest.param(lambda key: setattr(key, "anchor", "x"), id="anchor"),
+        pytest.param(lambda key: setattr(key, "comment", "note"), id="comment"),
+        pytest.param(lambda key: setattr(key, "comment_before", "note"), id="before"),
+        pytest.param(lambda key: setattr(key, "comment_after", "note"), id="after"),
+        pytest.param(lambda key: key.make_alias("x"), id="alias"),
+    ],
+)
+def test_a_key_that_is_a_file_name_is_not_changed(tmp_path: Any, change: Any) -> None:
+    """`!include_dir_named` has no key to write to, so `save()` would lose the change."""
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "one.yaml").write_bytes(b"k: 1\n")
+    doc = yamlrocks.loads(
+        b"a: !include_dir_named d\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="it is the name of a file"):
+        change(doc.node["a"]["one"].key)
+    assert list(doc.to_dict()["a"]) == ["one"]
+
+    # The keys in the file are its own.
+    doc.node["a"]["one"]["k"].key.value = "new"
+    assert doc.to_dict() == {"a": {"one": {"new": 1}}}

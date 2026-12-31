@@ -188,6 +188,7 @@ def directives(tmp_path, monkeypatch):
     (tmp_path / "secrets.yaml").write_bytes(secrets.encode())
     (tmp_path / "dïr").mkdir()
     (tmp_path / "dïr" / "a.yaml").write_bytes("ü: ö\n".encode())
+    (tmp_path / "dïr" / "empty.yaml").write_bytes(b"")
     monkeypatch.setenv("YAMLROCKS_TEXT", "a longer text than the name")
     monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)
     option = (
@@ -293,3 +294,18 @@ def test_a_directive_copied_to_the_root_has_no_position(directives, key):
     target = directives("é: 1\n")
     target.node.value = {"k": source.node[key]}
     assert target.node["k"].range() == (1, 1, 1, 1)
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_what_a_copied_directory_holds(directives):
+    """Its files keep their positions, and an empty one stands nowhere."""
+    source = directives(DIRECTIVES)
+    empty = source.node["i"]["empty"]
+    assert DIRECTIVES[empty.char_offset : empty.end_char_offset] == "dïr"
+
+    target = directives("é: 1\nx: 0\n")
+    target["x"] = source.node["i"]
+    copy = target.node["x"]
+    assert copy["empty"].range() == (1, 1, 1, 1)
+    assert (copy["empty"].offset, copy["empty"].end_offset) == (0, 0)
+    assert copy["a"]["ü"].range() == source.node["i"]["a"]["ü"].range() == (1, 4, 1, 5)

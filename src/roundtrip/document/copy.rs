@@ -1579,6 +1579,11 @@ impl Rebase<'_> {
             if let Some(source) = node.source_mut() {
                 self.source(source);
             }
+            // What a directive reads from an empty file stands where the
+            // directive does, and the copy of that is in no loaded text.
+            if node.span.file_id == self.written_in {
+                node.lose_position();
+            }
             node.span.file_id = self.file_id(node.span.file_id);
             if let Some(mut start) = node.tagged_start() {
                 start.file_id = self.file_id(start.file_id);

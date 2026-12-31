@@ -540,7 +540,13 @@ impl YamlNode {
             return;
         }
 
-        self.span = Span::new(file_id, 0, 0, 0);
+        self.span.file_id = file_id;
+        self.lose_position();
+    }
+
+    /// Be nowhere in the loaded text of the file this node is in.
+    pub fn lose_position(&mut self) {
+        self.span = Span::new(self.span.file_id, 0, 0, 0);
         self.end_offset = 0;
         self.end_line = 0;
         self.end_column = 0;

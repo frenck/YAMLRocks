@@ -620,12 +620,26 @@ def test_a_literal_merge_key_does_not_replace_what_did_not_merge() -> None:
     assert doc.to_yaml() == source
 
 
-def test_a_literal_merge_key_next_to_a_merge_is_allowed() -> None:
-    """A mapping that merges leaves nothing under `<<`, so that key is free."""
-    doc = yamlrocks.loads(b"x: &x a\nn: {*x : 1, <<: {b: 2}}\n", option=RT)
+@pytest.mark.parametrize(
+    ("value", "merged"),
+    [
+        ("{b: 2}", {"b": 2}),
+        ("[{b: 2}, {c: 3}]", {"b": 2, "c": 3}),
+        ("null", {}),
+        ("", {}),
+        ("[~, {b: 2}]", {"b": 2}),
+        ("[]", {}),
+    ],
+)
+def test_a_literal_merge_key_next_to_a_merge_is_allowed(
+    value: str, merged: dict[str, int]
+) -> None:
+    """A merge key that leaves nothing under `<<` leaves that key free."""
+    source = f"x: &x a\nn:\n  *x : 1\n  <<: {value}\n"
+    doc = yamlrocks.loads(source.encode(), option=RT)
 
     doc.node["x"].value = "<<"
-    assert doc.to_dict()["n"] == {"<<": 1, "b": 2}
+    assert doc.to_dict()["n"] == {"<<": 1, **merged}
 
 
 @pytest.mark.parametrize(

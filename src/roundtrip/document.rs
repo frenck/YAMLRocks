@@ -6716,7 +6716,8 @@ fn same_keys<'a>(
     let mut same = Vec::with_capacity(pairs.len());
     for (position, (key, value)) in pairs.iter().enumerate() {
         if is_ast_merge_key(key, anchors) {
-            if !merges_whole(value, anchors, &mut HashSet::new()) {
+            let tree = MergedNodes { reading, anchors };
+            if !merges_whole(value, &tree, &mut HashSet::new()) {
                 leftovers.push(position);
             }
             same.push(SameKey {
@@ -6750,22 +6751,22 @@ fn same_keys<'a>(
     Ok(same)
 }
 
-/// Whether all of `value`, the value of a merge key, merges: a mapping, or a
-/// list of those. `seen` holds the nodes found to merge already.
+/// Whether `value`, the value of a merge key, leaves nothing under the literal
+/// `<<`. `seen` holds the lists read already.
 fn merges_whole<'a>(
     value: &'a YamlNode,
-    anchors: &AnchorMap<'a>,
+    tree: &MergedNodes<'_, 'a>,
     seen: &mut HashSet<*const YamlNode>,
 ) -> bool {
-    let value = resolved(value, anchors);
+    let value = tree.definition(value);
     // Recurses once per nesting level over attacker-controlled depth.
-    crate::stack::guard(|| match &value.kind {
-        YamlNodeKind::Mapping(_) => true,
-        YamlNodeKind::Sequence(items) => {
+    crate::stack::guard(|| match tree.source(value) {
+        MergeSource::Mapping(_) | MergeSource::Nothing => true,
+        MergeSource::List { items, .. } => {
             !seen.insert(std::ptr::from_ref(value))
-                || items.iter().all(|item| merges_whole(item, anchors, seen))
+                || items.iter().all(|item| merges_whole(item, tree, seen))
         }
-        _ => false,
+        MergeSource::Unmergeable(_) => false,
     })
 }
 

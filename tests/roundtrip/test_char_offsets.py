@@ -254,3 +254,25 @@ def test_a_detached_alias_has_no_position():
     for node in (copy, copy[1]):
         assert (node.offset, node.end_offset) == (0, 0)
         assert (node.char_offset, node.end_char_offset) == (0, 0)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("extra", [{}, {"new": 1}])
+def test_what_an_edit_leaves_in_place_keeps_its_position(directives, extra):
+    """Assigning a mapping back keeps its directives, their keys and cursors."""
+    text = "é: 1\nm:\n  ä: !secret pw\n  b: !secret other\n  c: !env_var ö x\n"
+    doc = directives(text)
+    doc["m"] = doc["m"].to_dict() | extra
+    cursors = {key: doc.node["m"][key] for key in ("ä", "b", "c")}
+    values = {key: cursor.value for key, cursor in cursors.items()}
+
+    for key, written in (("ä", "pw"), ("b", "other"), ("c", "ö x")):
+        cursor = cursors[key]
+        assert text[cursor.char_offset : cursor.end_char_offset] == written
+        name = cursor.key
+        assert text[name.char_offset : name.end_char_offset] == key
+
+    # The entries behind a deleted one move up, and a cursor follows its own.
+    del doc["m"]["ä"]
+    assert cursors["b"].value == values["b"]
+    assert cursors["c"].value == values["c"]

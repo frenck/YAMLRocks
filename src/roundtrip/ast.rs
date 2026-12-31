@@ -527,8 +527,19 @@ impl YamlNode {
         self.end_column = other.end_column;
     }
 
-    /// Be written in the file `file_id` by an edit: nowhere in its loaded text.
-    pub fn place_without_position(&mut self, file_id: u32) {
+    /// Be part of a value an edit writes in the file `file_id`: nowhere in its
+    /// loaded text.
+    ///
+    /// A node without a [`serial`](Self::serial) is no new one, but a loaded
+    /// node that the edit left in its place. It keeps its position, which is
+    /// what tells it apart (see [`origin`](Self::origin) and
+    /// [`item_id`](Self::item_id)).
+    pub fn be_written_in(&mut self, file_id: u32) {
+        if self.serial() == 0 {
+            self.span.file_id = file_id;
+            return;
+        }
+
         self.span = Span::new(file_id, 0, 0, 0);
         self.end_offset = 0;
         self.end_line = 0;

@@ -7651,17 +7651,11 @@ fn place_in_file(value: &mut YamlNode, file_id: u32) {
         if let Some(source) = value.source() {
             let is_in_place = matches!(source.tag.resolved(), "!secret" | "!env_var");
             if is_in_place || value.span.file_id == file_id {
-                // One without a serial is no copy but the loaded node, kept
-                // where it was: a cursor on it finds it by its position.
-                if value.serial() == 0 {
-                    value.span.file_id = file_id;
-                } else {
-                    value.place_without_position(file_id);
-                }
+                value.be_written_in(file_id);
             }
             return;
         }
-        value.place_without_position(file_id);
+        value.be_written_in(file_id);
         match &mut value.kind {
             YamlNodeKind::Mapping(pairs) => {
                 for (key, entry) in pairs {

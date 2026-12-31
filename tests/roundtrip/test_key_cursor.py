@@ -267,7 +267,7 @@ def test_an_edit_inside_a_key_does_not_repeat_another_key(
     for step in path:
         node = node[step]
 
-    with pytest.raises(ValueError, match="the key it is in would become one"):
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
         node.value = new
     assert doc.to_yaml() == source.encode()
 
@@ -281,7 +281,7 @@ def test_a_key_inside_a_key_does_not_repeat_another_key() -> None:
     doc = yamlrocks.loads(source, option=RT)
     first, _ = doc.keys()
 
-    with pytest.raises(ValueError, match="the key it is in would become one"):
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
         doc.node[first].key["a"].key.value = "b"
     assert doc.to_yaml() == source
 
@@ -294,7 +294,7 @@ def test_an_alias_inside_a_key_does_not_repeat_another_key() -> None:
     source = b"x: &x b\n? [a]\n: 1\n? [b]\n: 2\n"
     doc = yamlrocks.loads(source, option=RT)
 
-    with pytest.raises(ValueError, match="stands for already"):
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
         doc.node[("a",)].key[0].make_alias("x")
     assert doc.to_yaml() == source
 
@@ -304,7 +304,7 @@ def test_aliases_of_one_nan_inside_keys_are_the_same_key() -> None:
     source = b"x: &x .nan\n? [a]\n: 1\n? [*x]\n: 2\n"
     doc = yamlrocks.loads(source, option=RT)
 
-    with pytest.raises(ValueError, match="stands for already"):
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
         doc.node[("a",)].key[0].make_alias("x")
     assert doc.to_yaml() == source
 
@@ -361,3 +361,115 @@ def test_a_large_key_is_checked_with_a_budget_for_each_read() -> None:
 
     doc.node[key].key[0].value = "r"
     assert doc.to_yaml() == source.replace("[q", "[r").encode()
+
+
+# -- Keys that read the edited node through an alias --------------------------
+
+
+def rename(*path: Any) -> Any:
+    """An edit renaming the key at `path` to `b`."""
+
+    def change(doc: yamlrocks.YAMLRocksDocument) -> None:
+        node_at(doc, path).key.value = "b"
+
+    return change
+
+
+def set_value(*path: Any) -> Any:
+    """An edit setting the value at `path` to `b`."""
+
+    def change(doc: yamlrocks.YAMLRocksDocument) -> None:
+        node_at(doc, path).value = "b"
+
+    return change
+
+
+def make_alias(*path: Any) -> Any:
+    """An edit making the node at `path` an alias of `z`."""
+
+    def change(doc: yamlrocks.YAMLRocksDocument) -> None:
+        node_at(doc, path).make_alias("z")
+
+    return change
+
+
+def node_at(
+    doc: yamlrocks.YAMLRocksDocument, path: tuple[Any, ...]
+) -> yamlrocks.YAMLRocksNode:
+    """The cursor at `path`."""
+    node = doc.node
+    for step in path:
+        node = node[step]
+    return node
+
+
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        pytest.param("&x a: 1\nn: {*x : 2, b: 3}\n", rename("a"), id="rename"),
+        pytest.param("a: &x a\nn: {*x : 2, b: 3}\n", set_value("a"), id="value"),
+        pytest.param("a: &x a\nn: {[*x]: 2, [b]: 3}\n", set_value("a"), id="in_a_key"),
+        pytest.param("a: &x [a]\nn: {*x : 2, [b]: 3}\n", set_value("a", 0), id="part"),
+        pytest.param(
+            "q: &q a\na: &x [*q]\nn: {*x : 2, [b]: 3}\n", set_value("q"), id="chain"
+        ),
+        pytest.param(
+            "z: &z b\na: &x [a]\nn: {*x : 2, [b]: 3}\n",
+            make_alias("a", 0),
+            id="make_alias",
+        ),
+        pytest.param(
+            "a: &x a\nn: {[*x, *x]: 2, [*x, b]: 3}\n", set_value("a"), id="two_keys"
+        ),
+    ],
+)
+def test_a_key_elsewhere_that_reads_the_node_does_not_repeat_another_key(
+    source: str, change: Any
+) -> None:
+    """An alias key follows its anchor, so an edit there is checked as well."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="would become one the mapping has already"):
+        change(doc)
+    assert doc.to_yaml() == source.encode()
+
+    # With another name for the other entry, the same edit is fine.
+    source = (
+        source.replace("b: 3", "c: 3").replace("[b]", "[c]").replace("b]: 3", "c]: 3")
+    )
+    doc = yamlrocks.loads(source, option=RT)
+    change(doc)
+    assert len(yamlrocks.loads(doc.to_yaml())["n"]) == 2
+
+
+def test_an_edit_of_an_anchored_node_ignores_keys_repeated_already() -> None:
+    """A repeated key in the file that the edit has nothing to do with is left alone."""
+    source = b"a: &x a\nn: {*x : 2, c: 3, c: 4}\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["a"].value = "b"
+    assert doc.to_yaml() == b"a: &x b\nn: {*x : 2, c: 3, c: 4}\n"
+
+
+@pytest.mark.parametrize("new", ["b", float("nan")], ids=["text", "nan"])
+@pytest.mark.parametrize("key", ["*x ", "[*x]"], ids=["alias", "in_a_key"])
+def test_keys_that_were_the_same_already_do_not_refuse_an_edit(
+    key: str, new: str | float
+) -> None:
+    """Two keys that read the node and were the same before the edit still are after it."""
+    source = f"x: &x a\nn:\n  ? {key}\n  : 1\n  ? {key}\n  : 2\n"
+    doc = yamlrocks.loads(source.encode(), option=RT)
+
+    doc.node["x"].value = new
+    assert len(doc.to_dict()["n"]) == 1
+
+
+def test_an_alias_made_again_in_a_repeated_key_is_no_change() -> None:
+    """`make_alias` with the alias the node is already makes no new repeated key."""
+    doc = yamlrocks.loads(b"x: &x a\n? [*x]\n: 1\n? [*x]\n: 2\n", option=RT)
+    item = doc.node[("a",)].key[0]
+    doc.node["x"].value = float("nan")
+    before = doc.to_yaml()
+
+    item.make_alias("x")
+    assert doc.to_yaml() == before

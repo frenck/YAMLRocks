@@ -1356,6 +1356,11 @@ except ValueError as err:
 # cannot rename this key to 'port': the mapping has that key already. Delete or rename the other entry first
 ```
 
+A key elsewhere can read the node you edit, through an alias (`*x : value`) or
+because it is a collection the node is in (`? [a]`). Setting `value` or calling
+`make_alias` also raises `ValueError` when that would give such a key a name its
+mapping has already.
+
 A cursor or view you took under the old name is stale after a rename, and raises
 `KeyError`. Take a new one under the new name.
 

@@ -2061,10 +2061,6 @@ def test_a_rebuild_keeps_the_blank_lines_at_the_edges_of_a_document(
 @pytest.mark.parametrize(
     ("src", "expected"),
     [
-        pytest.param("a: 1\n\n...\n", "a: 1\n", id="above-an-end-marker"),
-        pytest.param(
-            "a: 1\n...\n\n---\nb: 2\n", "a: 1\n---\nb: 2\n", id="below-an-end-marker"
-        ),
         pytest.param(
             "--- # c\n\na: 1\n", "---\n# c\n\na: 1\n", id="below-a-commented-marker"
         ),
@@ -2074,7 +2070,7 @@ def test_a_rebuild_keeps_the_blank_lines_at_the_edges_of_a_document(
     ],
 )
 def test_the_blank_lines_a_rebuild_does_not_keep(src: str, expected: str) -> None:
-    """Next to a `...` or a comment that moves, a blank line is not written anywhere else."""
+    """Next to a directive or a comment that moves, a blank line is not written anywhere else."""
     doc = yamlrocks.loads(src.encode(), option=RT)
     assert reemit.emit_from_tree(doc) == expected.encode()
 

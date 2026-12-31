@@ -191,7 +191,8 @@ pub struct BlankRun {
     pub whitespace: Box<str>,
 }
 
-/// The blank lines at the edges of a document in its stream.
+/// What is at the edges of a document in its stream: the blank lines there,
+/// and the `...` that closes it.
 ///
 /// They belong to the document's place, not to its root value: the same node
 /// can go elsewhere, as an item of a list, and those lines do not go with it.
@@ -205,11 +206,25 @@ pub struct DocumentSpacing {
     /// The blank lines the document opens with: right below its `---`, or at
     /// the start of a stream whose first document has none.
     pub opening: BlankRun,
+    /// The `...` that closes the document, when it has one.
+    pub end: Option<DocumentEnd>,
     /// The blank lines the document ends with, above the `---` of the next or
-    /// the comments in front of that.
+    /// the comments in front of that. Below its `...`, when it has one.
     /// Only written with a document below it. How the last one ends is up to
     /// the end of the source.
     pub closing: BlankRun,
+}
+
+/// The `...` line that closes a document. The comments above it are foot
+/// comments of the document, and so are those below the last document's (see
+/// [`FootPlace::BelowEnd`]).
+#[derive(Debug, Clone, Default)]
+pub struct DocumentEnd {
+    /// The blank lines right above the `...`.
+    pub blank_above: BlankRun,
+    /// What the line holds behind the `...`: blanks, and a comment. Without
+    /// its line break.
+    pub behind: Box<str>,
 }
 
 /// What a node of a flow collection has between it and the `,` or `:` in front
@@ -1964,7 +1979,7 @@ impl YamlNode {
         let foot = self.foot_comments_mut();
         if set_back {
             foot.clone_from_slice(loaded);
-        } else if let Some(first) = foot.iter_mut().find(|comment| !comment.in_brackets) {
+        } else if let Some(first) = foot.iter_mut().find(|comment| !comment.is_in_brackets()) {
             first.set_blank_before(blank_above_foot(loaded));
         }
     }
@@ -2181,14 +2196,12 @@ pub struct EmptyDocuments {
 #[derive(Debug, Clone, Default)]
 pub struct DocumentText {
     /// The lines between the document before this one and this one's empty
-    /// documents, or its own start: comments, blank lines, and the `...` that
-    /// closes the document before it. Empty for the first document.
+    /// documents, or its own start: comments and blank lines. Empty for the
+    /// first document.
     pub lead: String,
-    /// Whether [`lead`](Self::lead) holds the `...` that closes the document
-    /// before this one.
-    pub lead_ends_document: bool,
     /// The document itself: its directives, its `---`, its content, and the
-    /// rest of the line its content ends on. The first document also owns the
+    /// rest of the line its content ends on. Closed by a `...`, it runs on
+    /// through the line of that. The first document also owns the
     /// comments above it, and the last one everything after it up to the
     /// empty documents that follow it, or the end of the stream.
     pub own: String,
@@ -2197,8 +2210,7 @@ pub struct DocumentText {
     /// them, so the content of the document is the same distance from here
     /// in both.
     pub own_end: usize,
-    /// Whether [`own`](Self::own) ends with a `...` of its own, which only
-    /// the last document of a stream keeps there.
+    /// Whether [`own`](Self::own) holds the `...` that closes the document.
     pub own_ends_document: bool,
 }
 
@@ -2495,9 +2507,8 @@ pub struct FootComment {
     /// Whether the text stands right behind the `#` (`#note`), without the
     /// usual space.
     pub unspaced: bool,
-    /// Whether it was written above the closing bracket of a flow collection,
-    /// so that it is part of that collection's text.
-    pub in_brackets: bool,
+    /// Where it stands from what the node ends with.
+    pub place: FootPlace,
     /// Number of blank source lines right above this line, below the last
     /// entry or the comment line before it. Kept per line, so a count goes
     /// when its line does. The blank lines below the last line belong to what
@@ -2516,13 +2527,27 @@ pub struct FootComment {
     pub column_offset: i16,
 }
 
+/// Where a [`FootComment`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootPlace {
+    /// Above the closing bracket of a flow collection, so that it is part of
+    /// that collection's text.
+    InBrackets,
+    /// Below the node.
+    Below,
+    /// Below the `...` that closes the last document of a stream (see
+    /// [`DocumentEnd`]). Only on a document root: anywhere else it says no
+    /// more than [`FootPlace::Below`].
+    BelowEnd,
+}
+
 impl FootComment {
     /// A comment below the node, the only place a node without brackets has.
     pub fn below(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
             unspaced: false,
-            in_brackets: false,
+            place: FootPlace::Below,
             blank_before: 0,
             whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
@@ -2536,12 +2561,22 @@ impl FootComment {
         Self {
             text: text.into(),
             unspaced: false,
-            in_brackets: true,
+            place: FootPlace::InBrackets,
             blank_before: 0,
             whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
             column_offset: 0,
         }
+    }
+
+    /// Whether it stands above the closing bracket of a flow collection.
+    pub fn is_in_brackets(&self) -> bool {
+        self.place == FootPlace::InBrackets
+    }
+
+    /// Whether it stands below the `...` that closes its document.
+    pub fn is_below_end(&self) -> bool {
+        self.place == FootPlace::BelowEnd
     }
 
     /// Record the blank lines right above this line. See
@@ -2596,7 +2631,7 @@ pub(super) fn same_foot_lines(a: &[FootComment], b: &[FootComment]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(a, b)| a.text == b.text && a.in_brackets == b.in_brackets)
+            .all(|(a, b)| a.text == b.text && a.is_in_brackets() == b.is_in_brackets())
 }
 
 /// The blank lines above the first of `comments` that stands below the node,
@@ -2604,7 +2639,7 @@ pub(super) fn same_foot_lines(a: &[FootComment], b: &[FootComment]) -> bool {
 pub(super) fn blank_above_foot(comments: &[FootComment]) -> BlankRun {
     comments
         .iter()
-        .find(|comment| !comment.in_brackets)
+        .find(|comment| !comment.is_in_brackets())
         .map(FootComment::blank_run_before)
         .unwrap_or_default()
 }
@@ -2657,7 +2692,7 @@ impl Comments {
         self.inline_before_value = inline_before_value;
         self.value_pad = value_pad;
         self.foot = foot;
-        self.foot.retain(|comment| !comment.in_brackets);
+        self.foot.retain(|comment| !comment.is_in_brackets());
         self.blanks_behind_value = blanks_behind_value;
         self.blanks_behind_inline = blanks_behind_inline;
     }

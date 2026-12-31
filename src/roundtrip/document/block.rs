@@ -20,7 +20,9 @@
 //! is in the source.
 
 use super::change_place_comments;
-use crate::roundtrip::ast::{HeadComment, NodeStyle, SourcePlace, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{
+    FootPlace, HeadComment, NodeStyle, SourcePlace, YamlNode, YamlNodeKind,
+};
 use crate::roundtrip::emit::written_comments;
 use crate::scanner::Span;
 
@@ -127,7 +129,8 @@ fn write_in_block(node: &mut YamlNode, is_root: bool) {
 
     let mut foot = node.take_foot_comments();
     for comment in &mut foot {
-        if std::mem::take(&mut comment.in_brackets) {
+        if comment.is_in_brackets() {
+            comment.place = FootPlace::Below;
             comment.column_offset = 0;
         }
     }

@@ -97,9 +97,6 @@ def test_a_rebuild_keeps_comments_above_a_marker(
             b"# c\n%YAML 1.2\n---\na: 1\n",
             id="below-a-directive",
         ),
-        pytest.param(
-            b"a: 1\n...\n# c\nb: 2\n", b"a: 1\n---\n# c\nb: 2\n", id="no-marker"
-        ),
         # A line of blanks and a comment there can be text of the scalar.
         pytest.param(
             b"a: |\n  t\n # c\n---\nb: 1\n",
@@ -109,7 +106,7 @@ def test_a_rebuild_keeps_comments_above_a_marker(
     ],
 )
 def test_comments_a_rebuild_moves_near_a_marker(source: bytes, expected: bytes) -> None:
-    """A comment moves above a directive, below a `---` of ours, and out of the reach of a text."""
+    """A comment moves above a directive, and out of the reach of a text."""
     assert rebuild(source) == expected
 
 
@@ -252,7 +249,8 @@ def test_a_document_end_marker_keeps_a_comment_out_of_the_text_above(
     assert doc.to_yaml() == first + b"...\n" + comment + (
         b"---\nb: {k: [1,\n  2], n: 1}\n"
     )
-    # A rebuild of both leaves the `...` out, and moves the comment where needed.
+    # So it is in a rebuild of both.
+    assert first + b"...\n" + comment in reemit.emit_from_tree(doc)
     assert yamlrocks.loads_all(reemit.emit_from_tree(doc)) == doc.to_dict()
 
 
@@ -270,7 +268,7 @@ def test_a_document_end_marker_keeps_a_comment_out_of_the_text_above(
 def test_a_replaced_root_keeps_its_comment_out_of_the_text_above(
     first: bytes, comment: bytes, value: object
 ) -> None:
-    """A root set anew has no source to tell of the `...` above it, and its comment stays one."""
+    """The `...` above a root set anew stays, and so does the comment below that."""
     doc = yamlrocks.loads(first + b"...\n" + comment + b"---\nb: 1\n", option=RT)
 
     doc[1].node.value = value

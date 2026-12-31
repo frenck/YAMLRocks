@@ -1967,6 +1967,10 @@ def test_a_marker_in_the_text_of_a_scalar_is_no_marker(source: bytes) -> None:
             b"a:\n  b:\n    c: |\n      text\n  # y\n      # z\nq: 1\n",
             id="below-a-block-scalar",
         ),
+        pytest.param(
+            b"  a:\n  - x\n# outer\n  # continuation\n",
+            id="left-of-an-indented-root",
+        ),
     ],
 )
 def test_comments_below_an_outdented_one_keep_their_order(source: bytes) -> None:

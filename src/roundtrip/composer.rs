@@ -1089,8 +1089,11 @@ fn attach_comments(
             // to column 0 once the document is edited. A comment at the
             // document's own indent stays on the outermost node. One below
             // such a comment stays with it, see `claim_foot_comments`.
-            let target = foot_target(&mut *last, comment.span.column.min(ceiling));
-            ceiling = target.span.column;
+            // Left of the root itself, it is that column the next one may not
+            // pass: a list at the column of its key starts where the root does.
+            let column = comment.span.column.min(ceiling);
+            let target = foot_target(&mut *last, column);
+            ceiling = column.min(target.span.column);
             attach_comment_below(target, comment, &context, &mut state);
         }
 
@@ -1353,11 +1356,12 @@ fn claim_foot_comments(
         // A list at the column of its key (`a:` above `- 1`) is rebuilt
         // there, where a comment reads as one above the next entry. So that
         // is what a comment below such a list stays.
-        let target = foot_target(previous, comment.span.column.min(ceiling));
+        let column = comment.span.column.min(ceiling);
+        let target = foot_target(previous, column);
         if target.span.column <= entry_column {
             return;
         }
-        ceiling = target.span.column;
+        ceiling = column.min(target.span.column);
 
         attach_comment_below(target, comment, context, state);
     }

@@ -1821,8 +1821,41 @@ impl RoundTripEmitter {
         // indentation or a `- ` dash). Emit `? <key>` then `: <value>`, with both
         // indicators at `indent` and the key/value blocks one configured step
         // deeper (so `OPT_INDENT_4` applies to a represented block-collection key).
-        let child = indent + self.step();
         self.buf.push(b'?');
+        if let Some(column) = self.column_behind_indicator(key, indent) {
+            self.emit_collection_behind_indicator(key, indent, column);
+        } else {
+            self.emit_key_behind_question_mark(key, indent);
+        }
+        // The comments written between the key and the `:` are the value's head
+        // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
+        // Only a block collection writes its head itself, above its first entry.
+        let comments = written_comments(val);
+        if val.source().is_some() || !val.is_filled_block_collection() {
+            // Those below a commented `:` follow it. A copied sequence item
+            // has lines marked as below its bare dash, which is no place here.
+            let below_colon =
+                |comment: &HeadComment| comments.inline_before_value && comment.below_introducer;
+            for comment in comments.head.iter().filter(|c| !below_colon(c)) {
+                self.emit_head_comment(comment, indent);
+            }
+        }
+        self.write_indent(indent);
+        self.buf.push(b':');
+        if let Some(child) = self.column_behind_indicator(val, indent) {
+            self.emit_collection_behind_indicator(val, indent, child);
+            self.emit_foot(val.comments(), child);
+            self.note_block_collection(val, indent, child);
+        } else {
+            self.emit_value_after_colon(val, indent);
+        }
+    }
+
+    /// Write the explicit key `key` behind its `?` at `indent`, the cursor
+    /// just past that `?`: a block collection on the lines below, anything
+    /// else on its line.
+    fn emit_key_behind_question_mark(&mut self, key: &YamlNode, indent: usize) {
+        let child = indent + self.step();
         match &key.kind {
             YamlNodeKind::Mapping(m) if key.style == NodeStyle::Block && !m.is_empty() => {
                 self.emit_anchor_tag_compact(key);
@@ -1872,22 +1905,55 @@ impl RoundTripEmitter {
                 self.end_line();
             }
         }
-        // The comments written between the key and the `:` are the value's head
-        // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
-        // Only a block collection writes its head itself, above its first entry.
-        let comments = written_comments(val);
-        if val.source().is_some() || !val.is_filled_block_collection() {
-            // Those below a commented `:` follow it. A copied sequence item
-            // has lines marked as below its bare dash, which is no place here.
-            let below_colon =
-                |comment: &HeadComment| comments.inline_before_value && comment.below_introducer;
-            for comment in comments.head.iter().filter(|c| !below_colon(c)) {
-                self.emit_head_comment(comment, indent);
-            }
+    }
+
+    /// The column of the block collection `node`, an explicit key at `indent`
+    /// or its value, when it opens on the line of its `?` or `:`
+    /// (`: name: value`), as it was loaded. `None` for one that goes below it:
+    /// one an edit added, and one with something that has no place on that
+    /// line, such as an anchor, a tag or comment lines above its first entry.
+    fn column_behind_indicator(&self, node: &YamlNode, indent: usize) -> Option<usize> {
+        // What stands for a `!secret` or `!include` is written as that
+        // directive, never as the collection it was read as.
+        if node.source().is_some() || !node.compact || !node.is_filled_block_collection() {
+            return None;
         }
-        self.write_indent(indent);
-        self.buf.push(b':');
-        self.emit_value_after_colon(val, indent);
+        // Two columns in at least: the indicator and a space stand in front.
+        let step = self.loaded_indentation(node).filter(|&step| step >= 2)?;
+
+        let comments = node.comments();
+        let holds_the_line_open = node.anchor().is_some()
+            || node.tag().is_some()
+            || comments.inline.is_some()
+            || !comments.head.is_empty()
+            || node.blank_below_introducer() > 0;
+        let first_entry_has_comments = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.first().is_some_and(|(key, _)| {
+                !key.comments().head.is_empty() || comment_behind_key(key).is_some()
+            }),
+            YamlNodeKind::Sequence(items) => items
+                .first()
+                .is_some_and(|item| self.has_head_above_dash(item)),
+            _ => false,
+        };
+        if holds_the_line_open || first_entry_has_comments {
+            return None;
+        }
+
+        Some(indent + step)
+    }
+
+    /// Write the block collection `node` with its first entry on the line of
+    /// the `?` or `:` in front of it, the cursor just past that indicator, and
+    /// its entries at `column`. See
+    /// [`column_behind_indicator`](Self::column_behind_indicator).
+    fn emit_collection_behind_indicator(&mut self, node: &YamlNode, indent: usize, column: usize) {
+        self.write_indent(column - indent - 1);
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => self.emit_block_mapping_after_dash(pairs, column),
+            YamlNodeKind::Sequence(items) => self.emit_block_sequence_after_dash(items, column),
+            _ => {}
+        }
     }
 
     /// Emit everything after a mapping key's colon.
@@ -2223,6 +2289,29 @@ impl RoundTripEmitter {
             }
             on_this_line = compact_first_item(node);
         }
+    }
+
+    /// Whether [`emit_head_above_dash`](Self::emit_head_above_dash) has
+    /// anything to write for `item`.
+    fn has_head_above_dash(&self, item: &YamlNode) -> bool {
+        let mut on_this_line = Some(item);
+        while let Some(node) = on_this_line {
+            let comments = written_comments(node);
+            let nothing_below_dash = !comments.inline_before_value
+                && node.source().is_none()
+                && self.is_empty_entry(node);
+            let above = if comments.opens_below_introducer() && !nothing_below_dash {
+                comments.head_above_introducer().next().is_some()
+            } else {
+                !comments.head.is_empty()
+            };
+            if above {
+                return true;
+            }
+            on_this_line = compact_first_item(node);
+        }
+
+        false
     }
 
     /// The counterpart: emit the head comments an item carries *below* its dash,

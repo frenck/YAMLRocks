@@ -76,9 +76,15 @@ def test_a_rebuild_keeps_the_indentation(source: bytes, line_break: bytes) -> No
     ("source", "expected"),
     [
         pytest.param(
-            b"? a\n:   b: 1\n    c: 2\n", b"? a\n:\n  b: 1\n  c: 2\n", id="value"
+            b"? a\n:" + b" " * 300 + b"b: 1\n",
+            b"? a\n:\n  b: 1\n",
+            id="too-far-behind-a-colon",
         ),
-        pytest.param(b"?   - a\n: b\n", b"?\n  - a\n: b\n", id="key"),
+        pytest.param(
+            b"?" + b" " * 300 + b"- a\n: b\n",
+            b"?\n  - a\n: b\n",
+            id="too-far-behind-a-question-mark",
+        ),
         pytest.param(
             b"a:\n" + b" " * 300 + b"b: 1\n", b"a:\n  b: 1\n", id="too-far-in"
         ),
@@ -100,7 +106,7 @@ def test_a_rebuild_keeps_the_indentation(source: bytes, line_break: bytes) -> No
 def test_a_collection_without_a_kept_distance_goes_a_step_in(
     source: bytes, expected: bytes
 ) -> None:
-    """On the line of a `?` or `:`, or very far in, the emitter's own step holds."""
+    """Very far in, the emitter's own step holds."""
     output = reemit.emit_from_tree(yamlrocks.loads(source, option=RT))
     assert output == expected
     assert reemit.data_of(output) == reemit.data_of(source)

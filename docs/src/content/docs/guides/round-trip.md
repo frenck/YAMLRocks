@@ -1768,6 +1768,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The column of a value on the line below its key or dash (`key:`, then the
   text further in), and of an anchor or tag on a line of its own above a block
   mapping or list
+- A block mapping or list on the line of the `?` or `:` of an explicit key
+  (`? long key`, then `: name: value`)
 - An explicit `---` document-start marker, and which comments stand above it.
   Those belong to the document the `---` opens. A comment you set goes below
   the `---`.

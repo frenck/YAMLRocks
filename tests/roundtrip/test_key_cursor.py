@@ -473,3 +473,31 @@ def test_an_alias_made_again_in_a_repeated_key_is_no_change() -> None:
 
     item.make_alias("x")
     assert doc.to_yaml() == before
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "expected"),
+    [
+        (b"&x a: 1\n", "a", b"&x a: *x\n"),
+        (b"? &x [a]\n: 1\n", ("a",), b"? &x [a]\n: *x\n"),
+        (b"? [&x a]\n: 1\n", ("a",), b"? [&x a]\n: *x\n"),
+    ],
+    ids=["scalar", "collection", "inside"],
+)
+def test_a_value_can_be_an_alias_of_its_own_key(
+    source: bytes, key: Any, expected: bytes
+) -> None:
+    """A key comes before its value, so an anchor there is defined in time."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc.node[key].make_alias("x")
+    assert doc.to_yaml() == expected
+    assert doc.to_dict() == yamlrocks.loads(expected)
+
+
+def test_a_key_can_not_be_an_alias_of_its_own_value() -> None:
+    """The value comes after the key, so an anchor there is too late."""
+    source = b"a: &x 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="must be defined before"):
+        doc.node["a"].key.make_alias("x")
+    assert doc.to_yaml() == source

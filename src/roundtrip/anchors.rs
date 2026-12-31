@@ -210,22 +210,18 @@ fn same_step(node: Option<&YamlNode>, a: &PathSeg, b: &PathSeg) -> bool {
     }
 }
 
-/// Position of `seg` within its container `node` (key index for a mapping,
-/// element index for a sequence). Missing entries sort last.
-pub(crate) fn seg_order(node: Option<&YamlNode>, seg: &PathSeg) -> usize {
-    match (node.map(|n| &n.kind), seg) {
-        // A key node and its value share the entry's position. Comparing the two
-        // (only reachable for a same-entry self-reference like `&a k: *a`) yields
-        // "neither precedes", which is acceptable: the order matters only when
-        // creating a new alias via the edit API, never on load.
+/// Position of `seg` within its container `node`: the entry of a mapping, its
+/// key before its value, or the item of a sequence. Missing entries sort last.
+pub(crate) fn seg_order(node: Option<&YamlNode>, seg: &PathSeg) -> (usize, bool) {
+    let is_value = matches!(seg, PathSeg::Key(_));
+    let position = match (node.map(|n| &n.kind), seg) {
         (Some(YamlNodeKind::Mapping(pairs)), PathSeg::Key(step) | PathSeg::KeyNode(step)) => {
-            step.position(pairs).unwrap_or(usize::MAX)
+            step.position(pairs)
         }
-        (Some(YamlNodeKind::Sequence(items)), PathSeg::Index(step)) => {
-            step.position(items).unwrap_or(usize::MAX)
-        }
-        _ => usize::MAX,
-    }
+        (Some(YamlNodeKind::Sequence(items)), PathSeg::Index(step)) => step.position(items),
+        _ => None,
+    };
+    (position.unwrap_or(usize::MAX), is_value)
 }
 
 /// The path to the node carrying `&name` in the first document, by document

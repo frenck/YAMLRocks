@@ -36,6 +36,8 @@ LAYOUTS = [
     # With its anchor or tag in front of it.
     pytest.param(b"a:\n    !t text\n", id="tagged"),
     pytest.param(b"a:\n    &y text\n", id="anchored"),
+    pytest.param(b"a:\n    !t [1, 2]\n", id="tagged-flow-sequence"),
+    pytest.param(b"-\n    &y {b: 1}\n", id="anchored-flow-mapping-below-a-dash"),
     # An anchor or tag with nothing behind it.
     pytest.param(b"a:\n    !t\n", id="tag-of-an-empty-value"),
     pytest.param(b"a:\n !t\nb: 1\n", id="tag-of-an-empty-value-one-column"),
@@ -102,6 +104,21 @@ def test_a_tag_set_on_the_value_goes_in_front_of_it() -> None:
     doc.node["a"].tag = "!u"
 
     assert reemit.emit_both_ways(doc) == b"a:\n      !u text\nb: 1\n"
+
+
+@pytest.mark.parametrize(("style", "header"), [("literal", b"|9-"), ("folded", b">9-")])
+@pytest.mark.parametrize("introducer", [b"a:", b"-"], ids=["key", "dash"])
+def test_a_block_style_set_far_in_keeps_a_one_digit_indicator(
+    style: str, header: bytes, introducer: bytes
+) -> None:
+    """Text that needs an indentation indicator stands at most nine columns in."""
+    doc = yamlrocks.loads(introducer + b'\n            " x"\n', option=RT)
+
+    doc.node["a" if introducer == b"a:" else 0].style = style
+
+    output = reemit.emit_both_ways(doc)
+    assert output == introducer + b"\n            " + header + b"\n          x\n"
+    assert yamlrocks.loads(output) == doc.to_dict()
 
 
 @pytest.mark.parametrize(

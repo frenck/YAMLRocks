@@ -2901,6 +2901,14 @@ impl RoundTripEmitter {
         // At the document root there is no parent node; an indentation
         // indicator there counts from column 0.
         let parent_indent = self.parent_indent().max(0) as usize;
+        // An indentation indicator is one digit. A header further in than
+        // that, on a line of its own below its key or dash, has its text
+        // closer to the key.
+        let body_indent = if crate::emit_util::needs_indentation_indicator(value) {
+            body_indent.min(parent_indent + 9)
+        } else {
+            body_indent
+        };
 
         let header_start = self.buf.len();
         crate::emit_util::push_block_scalar_header(

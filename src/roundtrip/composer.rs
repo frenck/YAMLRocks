@@ -1836,8 +1836,8 @@ fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
     }
 }
 
-/// Record how far the line of `node`, a scalar, an alias or an empty value,
-/// stands from `column`, that of the entry it is the value or the item of,
+/// Record how far the line of `node`, anything but a block collection, stands
+/// from `column`, that of the entry it is the value or the item of,
 /// when it is written on a line below its key or dash:
 ///
 /// ```yaml
@@ -1848,10 +1848,7 @@ fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
 /// That line starts with its anchor and tag, when it has them there. An empty
 /// value has nothing else on it.
 fn record_line_indentation(node: &mut YamlNode, column: u32, input: &str) {
-    if matches!(
-        node.kind,
-        YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
-    ) {
+    if node.is_filled_block_collection() {
         return;
     }
 

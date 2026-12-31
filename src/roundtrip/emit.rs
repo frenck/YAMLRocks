@@ -3249,15 +3249,22 @@ impl RoundTripEmitter {
     /// are in.
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
         // Read again, each of these goes to the deepest collection it is
-        // indented into, whatever comments are above it. So the one the last
-        // entry holds stays the one to keep out of, below every line.
-        let last_entry = self
+        // indented into. So the one the last entry holds stays the one to keep
+        // out of, below every line, until one of them is left of its entries:
+        // that line ends it, and the ones below stay with this node however
+        // far they are indented.
+        let mut last_entry = self
             .reads_on
             .filter(|above| above.is_collection && above.end == self.buf.len());
 
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
             self.emit_blank_before(comment.blank_before, &comment.whitespace_before);
             self.emit_comment_line_offset(comment.written(), indent, comment.column_offset);
+
+            let column = indent.saturating_add_signed(isize::from(comment.column_offset));
+            if last_entry.is_some_and(|collection| column < collection.column) {
+                last_entry = None;
+            }
             if let Some(collection) = last_entry {
                 self.reads_on = Some(ReadsOn {
                     end: self.buf.len(),

@@ -1129,7 +1129,9 @@ doc.node["restart"].comment_before  # 'restart policy'
 A comment at the column of the next entry is written above that entry and
 reads as its `comment_before`. The indentation decides, not the spacing: a
 blank line above an indented comment leaves it with the collection it is
-indented into.
+indented into. A comment below a less indented one stays with that one,
+however far it is indented, so a block of commented-out entries is read and
+written back as one.
 
 ### Writing metadata
 

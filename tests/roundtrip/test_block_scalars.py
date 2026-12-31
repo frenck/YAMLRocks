@@ -393,37 +393,42 @@ def test_a_new_block_scalar_takes_no_blank_lines_of_a_removed_entry(
 
 @pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
 @pytest.mark.parametrize(
-    ("src", "path"),
+    ("src", "path", "stays"),
     [
         pytest.param(
             "k:\n  m:\n    a: |\n      t\n  # c\n        # d\n",
             ["k"],
+            False,
             id="deeper-than-the-text",
         ),
         pytest.param(
             "k:\n  m:\n    a: |\n      t\n  # c\n      # d\nz: 1\n",
             ["k"],
+            False,
             id="as-deep-as-the-text",
         ),
         pytest.param(
             "k:\n  m:\n    a: >\n      t\n  # c\n\t# d\n",
             ["k"],
+            True,
             id="behind-a-tab",
         ),
         pytest.param(
             "k:\n- m:\n    a: |\n      t\n# c\n        # d\n",
             ["k"],
+            False,
             id="below-a-list-at-the-column-of-its-key",
         ),
     ],
 )
 def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
-    src: str, path: list, line_break: str
+    src: str, path: list, stays: bool, line_break: str
 ):
     """A block scalar keeps its text when the comment that closed it off is removed.
 
-    The comment line below the removed one is right below the text then, and
-    indented far enough to read as a line of it.
+    A comment line below the removed one that stays is right below the text
+    then, and indented far enough to read as a line of it. One that is indented
+    below the removed comment belongs with it, and goes with it.
     """
     source = src.replace("\n", line_break)
     doc = yamlrocks.loads(source, option=RT)
@@ -437,4 +442,4 @@ def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
     for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
         assert yamlrocks.loads(output) == expected
         assert b"# c" not in output
-        assert b"# d" in output
+        assert (b"# d" in output) is stays

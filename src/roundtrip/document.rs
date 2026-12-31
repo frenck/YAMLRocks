@@ -7406,9 +7406,9 @@ fn replace_node_at(
         _ => Styling::of(own, target),
     };
     let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
-    if let Some(file_id) = file_at(document_root, steps) {
-        place_in_file(&mut new_val, file_id);
-    }
+    // A document root is in no entry, and always written in the root file.
+    let file_id = file_at(document_root, steps).unwrap_or(ROOT_FILE_ID);
+    place_in_file(&mut new_val, file_id);
     if let Some(id) = item_id_at(document_root, steps) {
         new_val.take_over_item_id(id);
     }

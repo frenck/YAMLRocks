@@ -276,3 +276,20 @@ def test_what_an_edit_leaves_in_place_keeps_its_position(directives, extra):
     del doc["m"]["ä"]
     assert cursors["b"].value == values["b"]
     assert cursors["c"].value == values["c"]
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("key", ["s", "l", "e", "d", "i"])
+def test_a_directive_copied_to_the_root_has_no_position(directives, key):
+    """The root of a document is a place like any other for a copy."""
+    source = directives(DIRECTIVES)
+    target = directives("é: 1\n")
+    target.node.value = source.node[key]
+    root = target.node
+    assert root.source_tag == source.node[key].source_tag
+    assert (root.offset, root.end_offset) == (0, 0)
+    assert (root.char_offset, root.end_char_offset) == (0, 0)
+
+    target = directives("é: 1\n")
+    target.node.value = {"k": source.node[key]}
+    assert target.node["k"].range() == (1, 1, 1, 1)

@@ -1282,8 +1282,17 @@ fn attach_comment_below(
         0
     };
 
+    // One behind a tab has no column to keep. Left of the entries it stays
+    // there all the same: at their column it would read as a comment of the
+    // list that starts there (`a:` above `- 1`, both indented).
+    let mut offset = column_offset(comment, entry_column, context);
+    if offset == 0 && comment.span.column < entry_column {
+        offset =
+            i16::try_from(i64::from(comment.span.column) - i64::from(entry_column)).unwrap_or(0);
+    }
+
     node.foot_comments_mut().push(FootComment {
-        column_offset: column_offset(comment, entry_column, context),
+        column_offset: offset,
         blank_before: blank_lines.count,
         whitespace_before: blank_lines.whitespace,
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),

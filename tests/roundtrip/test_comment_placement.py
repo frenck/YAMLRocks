@@ -1999,3 +1999,15 @@ def test_an_entry_added_above_such_comments_leaves_them_in_order() -> None:
 
     expected = b"a:\n  b:\n    - x\n    - new\n  #c:\n    #- y\nz: 1\n"
     assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_comment_behind_a_tab_stays_left_of_an_indented_root() -> None:
+    """Rebuilt and read again, the root still holds both comment lines."""
+    source = b"  a:\n  - x\n\t# outer\n    # continuation\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    again = yamlrocks.loads(reemit.emit_from_tree(doc), option=RT)
+
+    assert doc.node.comment_after == "outer\ncontinuation"
+    assert again.node.comment_after == "outer\ncontinuation"
+    assert again.node["a"].comment_after is None

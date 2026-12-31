@@ -408,10 +408,10 @@ def test_a_new_block_scalar_takes_no_blank_lines_of_a_removed_entry(
             id="as-deep-as-the-text",
         ),
         pytest.param(
-            "k:\n  m:\n    a: >\n      t\n  # c\n\t# d\n",
+            "k:\n  m:\n    a: |\n      t\n  # c\n      \t# d\nz: 1\n",
             ["k"],
             True,
-            id="behind-a-tab",
+            id="behind-spaces-and-a-tab",
         ),
         pytest.param(
             "k:\n- m:\n    a: |\n      t\n# c\n        # d\n",
@@ -427,8 +427,9 @@ def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
     """A block scalar keeps its text when the comment that closed it off is removed.
 
     A comment line below the removed one that stays is right below the text
-    then, and indented far enough to read as a line of it. One that is indented
-    below the removed comment belongs with it, and goes with it.
+    then, and indented far enough to read as a line of it: the one behind a
+    tab is the next entry's. One that is indented below the removed comment
+    with spaces alone belongs with it, and goes with it.
     """
     source = src.replace("\n", line_break)
     doc = yamlrocks.loads(source, option=RT)

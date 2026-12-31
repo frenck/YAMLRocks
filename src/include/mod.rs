@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::decode::LoadWarning;
 use crate::display::{shown, shown_path};
@@ -16,6 +17,7 @@ use crate::roundtrip::ast::{
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::{RenderedFile, UnstorableEdit, WrittenFile};
 use crate::roundtrip::read_files::LoadCost;
+use crate::roundtrip::source_text::{FileSources, SourceText};
 use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, ScanErrorKind, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
@@ -118,7 +120,7 @@ pub struct IncludeResolver {
     /// Original source text of each registered file, indexed by `file_id`
     /// (parallel to `file_map`). Lets the writable-include path re-emit an
     /// unmodified included file byte-for-byte instead of from the AST.
-    file_sources: Vec<Option<String>>,
+    file_sources: Vec<Option<Arc<SourceText>>>,
     /// Cache of loaded `secrets.yaml` files, by path.
     secrets_cache: HashMap<PathBuf, secret::SecretsFile>,
     tags: ResolveTags,
@@ -285,14 +287,14 @@ impl IncludeResolver {
     fn register_file(&mut self, path: PathBuf, source: Option<String>) -> u32 {
         let id = self.file_map.len() as u32;
         self.file_map.push(path);
-        self.file_sources.push(source);
+        self.file_sources.push(source.map(SourceText::new));
         id
     }
 
     /// Consume the resolver and return both the `file_id` → path map and the
     /// `file_id` → original-source map, for byte-exact include write-back and
     /// for validating each included file's source.
-    pub fn into_parts(self) -> (Vec<PathBuf>, Vec<Option<String>>) {
+    pub fn into_parts(self) -> (Vec<PathBuf>, Vec<Option<Arc<SourceText>>>) {
         (self.file_map, self.file_sources)
     }
 
@@ -616,7 +618,9 @@ impl IncludeResolver {
         } else {
             // An empty included file normalizes to an empty mapping, matching
             // annotatedyaml (a missing value is configuration absence, not null).
-            YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span)
+            let mut empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+            empty.take_position_of(node);
+            empty
         };
 
         // Only the first document is read. The rest are kept as written, so
@@ -665,7 +669,8 @@ impl IncludeResolver {
             // `!include` normalization rather than a bare null.
             let rootless_text = file.rootless_text;
             let (value, stream) = file.documents.into_iter().next().unwrap_or_else(|| {
-                let empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+                let mut empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+                empty.take_position_of(node);
                 let stream = IncludedStream {
                     rootless_text,
                     ..IncludedStream::default()
@@ -1563,7 +1568,7 @@ fn scalar_text(node: &YamlNode) -> Option<String> {
 pub fn compute_include_changes(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
     secrets: &SecretEdits,
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
@@ -1580,7 +1585,7 @@ pub fn compute_include_changes(
 pub fn compute_include_renderings(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let collected = crate::roundtrip::emit::collect_include_renderings(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
@@ -1596,7 +1601,7 @@ pub fn compute_include_renderings(
 pub fn compute_include_contents(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
     secrets: &SecretEdits,
     paths: &[&PathBuf],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
@@ -1740,7 +1745,7 @@ impl Links {
 pub fn compute_changed_include_changes(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
+    file_sources: &FileSources,
     secrets: &SecretEdits,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
     let mut changes: Vec<(PathBuf, Vec<WrittenFile>)> = Vec::new();
@@ -1952,6 +1957,7 @@ impl DirectoryTarget {
         };
 
         let mut node = YamlNode::new(content, directive.span);
+        node.take_position_of(directive);
         node.set_source(Some(Box::new(IncludeSource {
             copy_id: 0,
             tag: directive_tag(directive, self.form.directive()),

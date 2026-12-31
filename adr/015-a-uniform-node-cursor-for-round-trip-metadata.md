@@ -79,3 +79,13 @@ its `value` renames the key in place. A key the mapping has already is refused, 
 see every key: a repeated one is only reached at its last entry. That walk is
 `to_tree()`, whose nodes carry the same positions. A separate walk method, and a
 public token stream, were left out: `to_tree()` visits every key already.
+
+_Update (2026-12-31), character offsets:_ `offset` and `end_offset` count bytes, and
+those do not index a Python `str` with other characters than ASCII. `char_offset`
+and `end_char_offset` do. They are properties of their own, so the meaning of the
+byte offsets does not depend on how the source was given, and `to_tree()` nodes
+have them too. An index of the characters is built per text, when the first one is
+asked for, so a load and `to_tree()` do not pay for it. A snapshot therefore keeps
+the source text alive, and a document of `loads_all()` that of its whole stream.
+The annotated types have byte offsets only: they do not hold the source, and
+slicing the encoded text gives the same result.

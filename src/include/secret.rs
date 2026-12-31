@@ -80,7 +80,7 @@ impl IncludeResolver {
                     // is what tells it apart from another item of its sequence:
                     // two directives to one aliased secret share its expanded
                     // copy, serial included.
-                    resolved.span = node.span;
+                    resolved.take_position_of(node);
                     resolved.set_serial(0);
                     renew_item_identities(&mut resolved);
                     resolved.set_source(Some(Box::new(IncludeSource {
@@ -116,6 +116,7 @@ impl IncludeResolver {
             // The null stands for the directive, which a rebuild of the file
             // writes again: the secret can be there on the next load.
             let mut missing = YamlNode::new(YamlNodeKind::Null, node.span);
+            missing.take_position_of(node);
             missing.set_source(Some(Box::new(IncludeSource {
                 copy_id: 0,
                 tag: directive_tag(node, "!secret"),

@@ -521,6 +521,39 @@ impl YamlNode {
         }
     }
 
+    /// Stand where `other` does in the source, from its start to its end.
+    pub fn take_position_of(&mut self, other: &Self) {
+        self.span = other.span;
+        self.end_offset = other.end_offset;
+        self.end_line = other.end_line;
+        self.end_column = other.end_column;
+    }
+
+    /// Be part of a value an edit writes in the file `file_id`: nowhere in its
+    /// loaded text.
+    ///
+    /// A node without a [`serial`](Self::serial) is no new one, but a loaded
+    /// node that the edit left in its place. It keeps its position, which is
+    /// what tells it apart (see [`origin`](Self::origin) and
+    /// [`item_id`](Self::item_id)).
+    pub fn be_written_in(&mut self, file_id: u32) {
+        if self.serial() == 0 {
+            self.span.file_id = file_id;
+            return;
+        }
+
+        self.span.file_id = file_id;
+        self.lose_position();
+    }
+
+    /// Be nowhere in the loaded text of the file this node is in.
+    pub fn lose_position(&mut self) {
+        self.span = Span::new(self.span.file_id, 0, 0, 0);
+        self.end_offset = 0;
+        self.end_line = 0;
+        self.end_column = 0;
+    }
+
     /// The extras of this node, allocated on the first write that needs them.
     fn extras_mut(&mut self) -> &mut NodeExtras {
         self.extras.get_or_insert_with(Box::default)

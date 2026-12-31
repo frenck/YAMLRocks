@@ -10,6 +10,7 @@ pub mod layout;
 pub(crate) mod read;
 pub(crate) mod read_files;
 pub(crate) mod restyle;
+pub mod source_text;
 pub mod splice;
 pub mod tree;
 pub mod upgrade;

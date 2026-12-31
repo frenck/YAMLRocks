@@ -774,6 +774,8 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `range()`          | `(start_line, start_col, end_line, end_col)`, all 1-based, for underlining the span.                                        |
 | `offset`           | 0-based byte offset of the first source character, in the source as UTF-8.                                                  |
 | `end_offset`       | 0-based byte offset just past the last source character.                                                                    |
+| `char_offset`      | `offset` in characters: indexes the source as a `str`.                                                                      |
+| `end_char_offset`  | `end_offset` in characters.                                                                                                 |
 | `file`             | Source file path, or `None` for a node written in a string or bytes, and without includes.                                  |
 | `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`. Assignable on a scalar, see below.   |
 | `anchor`           | Anchor name (`&name`), or `None`; assignable. Unique; `None` clears. Refused on an alias, or while an alias uses it.        |
@@ -872,6 +874,8 @@ snapshot does not change when the document is edited afterwards.
 | `range()`         | `(start_line, start_col, end_line, end_col)`, all 1-based.                                                                                                                    |
 | `offset`          | 0-based byte offset of the first source character, in the source as UTF-8.                                                                                                    |
 | `end_offset`      | 0-based byte offset just past the last source character.                                                                                                                      |
+| `char_offset`     | `offset` in characters: indexes the source as a `str`.                                                                                                                        |
+| `end_char_offset` | `end_offset` in characters.                                                                                                                                                   |
 | `file`            | Source file path, or `None` for a node written in a string or bytes, and without includes.                                                                                    |
 
 Aliases and merge keys are kept as written, so the caller decides whether to

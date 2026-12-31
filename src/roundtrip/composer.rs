@@ -1081,13 +1081,19 @@ fn attach_comments(
         last.end = comments.len();
     }
     if let Some(last) = nodes.last_mut() {
+        let mut ceiling = u32::MAX;
         while let Some(comment) = comments.get(state.cursor) {
             // Route each trailing comment to the deepest block it is indented
             // into, so a comment at the end of a nested final block is owned
             // by that block and re-emits at its indent instead of flattening
             // to column 0 once the document is edited. A comment at the
-            // document's own indent stays on the outermost node.
-            let target = foot_target(&mut *last, comment.span.column);
+            // document's own indent stays on the outermost node. One below
+            // such a comment stays with it, see `claim_foot_comments`.
+            // Left of the root itself, it is that column the next one may not
+            // pass: a list at the column of its key starts where the root does.
+            let column = comment.span.column.min(ceiling);
+            let target = foot_target(&mut *last, column);
+            ceiling = column.min(target.span.column);
             attach_comment_below(target, comment, &context, &mut state);
         }
 
@@ -1276,8 +1282,17 @@ fn attach_comment_below(
         0
     };
 
+    // One behind a tab has no column to keep. Left of the entries it stays
+    // there all the same: at their column it would read as a comment of the
+    // list that starts there (`a:` above `- 1`, both indented).
+    let mut offset = column_offset(comment, entry_column, context);
+    if offset == 0 && comment.span.column < entry_column {
+        offset =
+            i16::try_from(i64::from(comment.span.column) - i64::from(entry_column)).unwrap_or(0);
+    }
+
     node.foot_comments_mut().push(FootComment {
-        column_offset: column_offset(comment, entry_column, context),
+        column_offset: offset,
         blank_before: blank_lines.count,
         whitespace_before: blank_lines.whitespace,
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
@@ -1305,6 +1320,19 @@ fn attach_comment_below(
 /// below such a one. Only a comment on a line of its own counts: one behind
 /// the `-` that opens the next entry (`- # note`) trails that entry, and what
 /// stands below that dash is inside the entry.
+///
+/// A comment below one that went to an outer collection goes there too, however
+/// far it is indented. The deeper collection ended above the first, and its own
+/// foot comments are written before those of the outer one, which would swap
+/// the two lines:
+///
+/// ```yaml
+/// a:
+///   b:
+///     - 1
+///   # c:
+///     # - 2
+/// ```
 fn claim_foot_comments(
     previous: &mut YamlNode,
     entry: (u32, u32),
@@ -1316,6 +1344,7 @@ fn claim_foot_comments(
         return;
     }
 
+    let mut ceiling = u32::MAX;
     while let Some(comment) = context.comments.get(state.cursor) {
         let indented_into_previous = comment.span.line < entry_line
             && comment.span.column > entry_column
@@ -1336,10 +1365,12 @@ fn claim_foot_comments(
         // A list at the column of its key (`a:` above `- 1`) is rebuilt
         // there, where a comment reads as one above the next entry. So that
         // is what a comment below such a list stays.
-        let target = foot_target(previous, comment.span.column);
+        let column = comment.span.column.min(ceiling);
+        let target = foot_target(previous, column);
         if target.span.column <= entry_column {
             return;
         }
+        ceiling = column.min(target.span.column);
 
         attach_comment_below(target, comment, context, state);
     }

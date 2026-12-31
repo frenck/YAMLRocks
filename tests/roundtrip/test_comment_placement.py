@@ -1942,3 +1942,72 @@ def test_a_marker_in_the_text_of_a_scalar_is_no_marker(source: bytes) -> None:
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"a:\n  b:\n    - x\n  #c:\n    #- y\n  #d: 1\nz: 1\n",
+            id="commented-out-entry-with-a-list",
+        ),
+        pytest.param(
+            b"a:\n  - x\n  # - y\n    # k: 1\n  # - z\nb: 1\n",
+            id="commented-out-item-with-a-key",
+        ),
+        pytest.param(
+            b"a:\n  b: 1\n\n#c:\n  #d: 1\n  #e: 2\n",
+            id="at-the-end-of-the-file",
+        ),
+        pytest.param(
+            b"a:\n  b:\n    c: 1\n    # x\n  # y\n      # z\n# w\n    # v\nq: 1\n",
+            id="in-and-out-over-three-levels",
+        ),
+        pytest.param(
+            b"a:\n  b:\n    c: |\n      text\n  # y\n      # z\nq: 1\n",
+            id="below-a-block-scalar",
+        ),
+        pytest.param(
+            b"  a:\n  - x\n# outer\n  # continuation\n",
+            id="left-of-an-indented-root",
+        ),
+    ],
+)
+def test_comments_below_an_outdented_one_keep_their_order(source: bytes) -> None:
+    """A comment indented below a less indented one is written below it again."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+
+    assert output == source
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == source
+
+
+def test_a_comment_below_an_outdented_one_is_read_with_it() -> None:
+    """Both lines are the `comment_after` of the collection the first one closes."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    - x\n  #c:\n    #- y\nz: 1\n", option=RT)
+
+    assert doc.node["a"].comment_after == "c:\n- y"
+    assert doc.node["a"]["b"].comment_after is None
+
+
+def test_an_entry_added_above_such_comments_leaves_them_in_order() -> None:
+    """An item appended to the list above lands above both comment lines."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    - x\n  #c:\n    #- y\nz: 1\n", option=RT)
+
+    doc["a"]["b"].append("new")
+
+    expected = b"a:\n  b:\n    - x\n    - new\n  #c:\n    #- y\nz: 1\n"
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_comment_behind_a_tab_stays_left_of_an_indented_root() -> None:
+    """Rebuilt and read again, the root still holds both comment lines."""
+    source = b"  a:\n  - x\n\t# outer\n    # continuation\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    again = yamlrocks.loads(reemit.emit_from_tree(doc), option=RT)
+
+    assert doc.node.comment_after == "outer\ncontinuation"
+    assert again.node.comment_after == "outer\ncontinuation"
+    assert again.node["a"].comment_after is None

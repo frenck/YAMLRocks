@@ -100,9 +100,9 @@ def test_offsets_count_in_the_included_file(tmp_path):
     """A node of an included file is indexed in the text of that file."""
     sub = "ü: 'ö'\nz: ß\n"
     main = "ä: 日本\né: !include sub.yaml\ns: !secret pw\n"
-    (tmp_path / "sub.yaml").write_text(sub, encoding="utf-8")
-    (tmp_path / "secrets.yaml").write_text("ñ: 1\npw: x\n", encoding="utf-8")
-    (tmp_path / "main.yaml").write_text(main, encoding="utf-8")
+    (tmp_path / "sub.yaml").write_bytes(sub.encode())
+    (tmp_path / "secrets.yaml").write_bytes("ñ: 1\npw: x\n".encode())
+    (tmp_path / "main.yaml").write_bytes(main.encode())
     doc = yamlrocks.load(tmp_path / "main.yaml", option=RT | yamlrocks.OPT_INCLUDES)
 
     included = doc.node["é"]["z"]
@@ -124,7 +124,7 @@ def test_offsets_count_in_the_included_file(tmp_path):
 def test_a_copy_keeps_counting_in_its_own_file(tmp_path):
     """An include copied into another document brings its text along."""
     sub = "ü: 'ö'\nz: ß\n"
-    (tmp_path / "sub.yaml").write_text(sub, encoding="utf-8")
+    (tmp_path / "sub.yaml").write_bytes(sub.encode())
     options = {"option": RT | yamlrocks.OPT_INCLUDES, "include_dir": tmp_path}
     source = yamlrocks.loads("a: !include sub.yaml\n", **options)
     target = yamlrocks.loads("日本: 1\n", **options)

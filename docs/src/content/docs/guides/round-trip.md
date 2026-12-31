@@ -1662,12 +1662,16 @@ Round-trip mode keeps the parts of a document that carry human intent:
   the blank lines it has at its end. Below block scalar text (`|` or `>`) the
   end is left as written, since a line there can be part of the value.
 - Blank lines. A blank line between entries or comment lines, at
-  the start of the file, or above or below a `---` keeps the spaces and tabs it
-  holds. Right below a block scalar (`|` or `>`) a rebuild writes it empty, so
-  it never becomes part of that text. The ones around a `---` stay with their
-  document, and go when you delete it. A rebuild does not keep a blank line
-  around a `...`, directly below a directive, or below an anchor or tag that has
-  a line of its own above the document.
+  the start of the file, or above or below a `---` or `...` keeps the spaces and
+  tabs it holds. Right below a block scalar (`|` or `>`) a rebuild writes it
+  empty, so it never becomes part of that text. The ones around a `---` stay
+  with their document, and go when you delete it. A rebuild does not keep a
+  blank line directly below a directive, or below an anchor or tag that has a
+  line of its own above the document.
+- The `...` that ends a document, with a comment behind it (`... # done`). A
+  document below it that has no `---` does not get one. The `...` stays when you
+  replace the root of its document, and goes when you delete the document. Of
+  more than one `...` in a row, a rebuild keeps the first.
 - One exception to the indentation: a mapping or list on the line of a `?`, or of
   the `:` below it (`: - a`), goes to a line of its own on a rebuild, two spaces in.
 - Spaces and tabs at the end of a line. They stay behind a value that is

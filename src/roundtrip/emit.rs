@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::ast::{
-    BlankRun, Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember,
+    BlankRun, Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentEnd,
     DocumentLayout, DocumentText, EmptyDocument, FlowGap, FootComment, HeadComment, IncludeSource,
     IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace,
     YamlNode, YamlNodeKind, FLOW_SPACE,
@@ -377,10 +377,13 @@ fn block_scalar_at_end(roots: &[YamlNode], written: &[u8]) -> Option<BlockScalar
 /// `written` is all of it up to the blank lines at its end.
 fn written_last_block_scalar<'a>(roots: &'a [YamlNode], written: &[u8]) -> Option<&'a YamlNode> {
     let mut last = roots.last()?;
-    if last
+    let has_document_below = last
         .empty_documents()
-        .is_some_and(|empty| !empty.after.is_empty())
-    {
+        .is_some_and(|empty| !empty.after.is_empty());
+    let has_end_marker = last
+        .document_spacing()
+        .is_some_and(|spacing| spacing.end.is_some());
+    if has_document_below || has_end_marker {
         return None;
     }
 
@@ -660,7 +663,11 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             // line breaks would still take the blank lines in, and an empty
             // one has no text to set its indentation by, so as a document of
             // its own it reads on in column 0 too.
-            let ends_in = changed_before.and_then(last_block_scalar);
+            // Below the `...` that document has itself, none of this can
+            // happen.
+            let ends_in = changed_before
+                .filter(|_| stream_end == StreamEnd::OpenDocument)
+                .and_then(last_block_scalar);
             let keeps = emitter.follows_keep_chomped_scalar()
                 || ends_in.is_some_and(|scalar| keeps_line_breaks(scalar) || is_empty(scalar));
             if keeps && !text.lead.is_empty() {
@@ -674,40 +681,26 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             } else {
                 emitter.buf.extend_from_slice(text.lead.as_bytes());
             }
-            if text.lead_ends_document {
-                stream_end = StreamEnd::ClosedDocument;
-            }
         }
 
         let empty_documents = node.empty_documents();
         let empty_before = empty_documents.map_or(&[][..], |empty| &empty.before);
         // The lead of a source text holds the blank lines and the comments
-        // above it. Behind the `...` that directives need above them, the blank
-        // lines are not kept.
+        // above it. Behind a `...` that is only written because directives need
+        // one above them, the blank lines are not kept.
         let opens_with_directives = empty_before
             .first()
             .map_or(!node.directives().is_empty(), |empty| empty.has_directives);
         if text.is_none() {
             if let Some((previous, as_text)) = previous {
-                // A root that was replaced no longer has its source text, nor
-                // what that says about a `...` above it.
-                let source_known = node.document_text().is_some();
-                if as_text {
-                    emitter.note_block_scalar_at_end(previous, source_known);
+                if as_text && stream_end == StreamEnd::OpenDocument {
+                    emitter.note_block_scalar_at_end(previous);
                 }
-                if !opens_with_directives {
+                if !opens_with_directives || stream_end == StreamEnd::ClosedDocument {
                     emitter.emit_closing_blank_lines(previous);
                 }
 
-                // The source text above ended with a `...` that this document
-                // held. Without it, a comment that stood below it can be read
-                // as text of a block scalar above it.
-                let closed_in_source = as_text
-                    && node
-                        .document_text()
-                        .is_some_and(|loaded| loaded.lead_ends_document);
                 let ends_document = opens_with_directives
-                    || closed_in_source
                     || emitter.first_comment_joins_root_block_scalar(node, previous);
                 if stream_end == StreamEnd::OpenDocument && ends_document {
                     emitter.buf.extend_from_slice(b"...\n");
@@ -750,9 +743,10 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
         // Only the last root has empty documents behind it, and its source text
         // runs up to them.
         let empty_after = empty_documents.map_or(&[][..], |empty| &empty.after);
-        let space_below = empty_after
-            .first()
-            .is_some_and(|empty| text.is_none() && !empty.has_directives);
+        let space_below = text.is_none()
+            && empty_after.first().is_some_and(|empty| {
+                !empty.has_directives || stream_end == StreamEnd::ClosedDocument
+            });
         if space_below {
             emitter.emit_closing_blank_lines(node);
         }
@@ -1263,7 +1257,7 @@ impl RoundTripEmitter {
     /// Replay an empty document from its source text, after `stream_end`, and
     /// return how the stream ends once it is written. The text carries its own
     /// `---` and comments; only a closing `...` for an open document before it
-    /// can be missing, since the emitter does not keep a document's end marker.
+    /// can be missing, where an edit took the document that had one.
     fn emit_empty_document(
         &mut self,
         document: &EmptyDocument,
@@ -1309,7 +1303,7 @@ impl RoundTripEmitter {
 
     /// Write one document, with a block collection for its root at
     /// `root_column`, and return how the stream ends after it: open, unless the
-    /// document had to be closed with a `...`.
+    /// document was closed with a `...`.
     fn emit_document(&mut self, node: &YamlNode, root_column: usize) -> StreamEnd {
         // Directives precede the `---` that opens their document. A `%TAG` handle
         // is in scope only for this document, so replaying it keeps a tagged node
@@ -1338,8 +1332,7 @@ impl RoundTripEmitter {
             self.emit_directive(node, source);
             self.emit_behind_value(written_comments(node));
             self.buf.push(b'\n');
-            self.emit_foot(written_comments(node), 0);
-            return StreamEnd::OpenDocument;
+            return self.emit_below_document(node, 0);
         }
         // A synthetic (dump-path) root block collection that carries a tag emits
         // the tag on its own line, then its body indented one step under it, so
@@ -1392,18 +1385,49 @@ impl RoundTripEmitter {
                 self.emit_inline_content(node, self.step());
                 self.emit_behind_value(node.comments());
                 self.end_line();
-
-                let first_foot = node.comments().foot.first();
-                if first_foot.is_some_and(|foot| self.joins_root_block_scalar(node, foot.written()))
-                {
-                    self.buf.extend_from_slice(b"...\n");
-                    self.emit_foot(node.comments(), 0);
-                    return StreamEnd::ClosedDocument;
-                }
             }
         }
-        self.emit_foot(node.comments(), root_column);
-        StreamEnd::OpenDocument
+        self.emit_below_document(node, root_column)
+    }
+
+    /// Write what stands below the content of the document `node`, just
+    /// written: its foot comments, at `indent`, and the `...` that closes it.
+    /// Returns how the stream ends after it.
+    fn emit_below_document(&mut self, node: &YamlNode, indent: usize) -> StreamEnd {
+        let comments = written_comments(node);
+        let end = node
+            .document_spacing()
+            .and_then(|spacing| spacing.end.as_ref());
+        let above_end = |comment: &FootComment| end.is_none() || !comment.is_below_end();
+
+        // A comment that would be read as text of the document goes below a
+        // `...`, its own where it has one.
+        let first_above = comments.foot.iter().find(|comment| above_end(comment));
+        let joins =
+            first_above.is_some_and(|foot| self.joins_root_block_scalar(node, foot.written()));
+        if joins {
+            self.emit_end_marker(end);
+            self.emit_foot(comments, indent);
+            return StreamEnd::ClosedDocument;
+        }
+
+        self.emit_foot_lines(comments, indent, above_end);
+        let Some(end) = end else {
+            return StreamEnd::OpenDocument;
+        };
+        self.emit_blank_run(&end.blank_above);
+        self.emit_end_marker(Some(end));
+        self.emit_foot_lines(comments, indent, |comment| comment.is_below_end());
+        StreamEnd::ClosedDocument
+    }
+
+    /// Write a `...`, with what `end` has behind it on its line.
+    fn emit_end_marker(&mut self, end: Option<&DocumentEnd>) {
+        self.buf.extend_from_slice(b"...");
+        if let Some(end) = end {
+            self.buf.extend_from_slice(end.behind.as_bytes());
+        }
+        self.buf.push(b'\n');
     }
 
     /// Whether the first comment line that `node` has above its `---` would be
@@ -1419,7 +1443,7 @@ impl RoundTripEmitter {
     /// Whether `comment`, written right after the root block scalar `node` in
     /// column 0, would be read as a line of its content. At the root a block
     /// scalar's lines may start at column 0, where its source ended it with a
-    /// `...` that the tree does not keep; an empty one takes its indentation
+    /// marker that an edit can take away; an empty one takes its indentation
     /// from the first line that follows. The scalar is the document written
     /// last, so it starts at `root_content_start`.
     fn joins_root_block_scalar(&self, node: &YamlNode, comment: CommentText<'_>) -> bool {
@@ -1510,10 +1534,7 @@ impl RoundTripEmitter {
     /// written, ends in. The emitter did not write that scalar itself, and the
     /// blank lines below it may not become part of it (see
     /// [`emit_blank_before`](Self::emit_blank_before)), nor the comment lines.
-    ///
-    /// `below_known` says whether the source of the document below it is there
-    /// to tell that a `...` stood between the two.
-    fn note_block_scalar_at_end(&mut self, node: &YamlNode, below_known: bool) {
+    fn note_block_scalar_at_end(&mut self, node: &YamlNode) {
         let written = self.buf.trim_ascii_end();
         let Some(scalar) = written_last_block_scalar(std::slice::from_ref(node), written) else {
             return;
@@ -1521,11 +1542,9 @@ impl RoundTripEmitter {
 
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
-        // The comments below a text that did not change are where they were,
-        // behind a `...` that is written back where one stood. A new text can
-        // be in any column but the first, so none goes deeper. Neither where
-        // a `...` could have stood that nothing tells of anymore.
-        if place_modified(node) || !below_known {
+        // The comments below a text that did not change are where they were. A
+        // new text can be in any column but the first, so none goes deeper.
+        if place_modified(node) {
             self.note_block_scalar(1);
         }
         // The text has the header it was loaded with, also below a comment an
@@ -3212,7 +3231,7 @@ impl RoundTripEmitter {
     /// Emit the comments of `foot` that stand above a flow collection's closing
     /// bracket, each on its own line at the entries' `indent`.
     fn emit_closing_comments(&mut self, foot: &[FootComment], indent: usize) {
-        for comment in foot.iter().filter(|comment| comment.in_brackets) {
+        for comment in foot.iter().filter(|comment| comment.is_in_brackets()) {
             self.emit_comment_line(comment.written(), indent);
         }
     }
@@ -3248,6 +3267,17 @@ impl RoundTripEmitter {
     /// ones above a closing bracket are written with the flow collection they
     /// are in.
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
+        self.emit_foot_lines(comments, indent, |_| true);
+    }
+
+    /// Like [`emit_foot`](Self::emit_foot), for the comments that
+    /// `is_written_here` holds for.
+    fn emit_foot_lines(
+        &mut self,
+        comments: CommentsView<'_>,
+        indent: usize,
+        is_written_here: impl Fn(&FootComment) -> bool,
+    ) {
         // Read again, each of these goes to the deepest collection it is
         // indented into. So the one the last entry holds stays the one to keep
         // out of, below every line, until one of them is left of its entries:
@@ -3257,7 +3287,11 @@ impl RoundTripEmitter {
             .reads_on
             .filter(|above| above.is_collection && above.end == self.buf.len());
 
-        for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
+        let written_here = comments
+            .foot
+            .iter()
+            .filter(|comment| !comment.is_in_brackets() && is_written_here(comment));
+        for comment in written_here {
             self.emit_blank_before(comment.blank_before, &comment.whitespace_before);
             self.emit_comment_line_offset(comment.written(), indent, comment.column_offset);
 
@@ -4165,7 +4199,7 @@ impl<'a> MemberFile<'a> {
                         let (inside, below) = item
                             .take_foot_comments()
                             .into_iter()
-                            .partition(|comment| comment.in_brackets);
+                            .partition(|comment| comment.is_in_brackets());
                         item.set_foot_comments(inside);
                         wrapper.set_foot_comments(below);
                         wrapper.modified = true;
@@ -4910,7 +4944,7 @@ fn is_new_collection(node: &YamlNode) -> bool {
 /// Whether `foot`, of a flow collection, holds a comment above its closing
 /// bracket.
 fn holds_closing_comment(foot: &[FootComment]) -> bool {
-    foot.iter().any(|comment| comment.in_brackets)
+    foot.iter().any(|comment| comment.is_in_brackets())
 }
 
 /// The key and value of `item` when a flow sequence writes it as a pair

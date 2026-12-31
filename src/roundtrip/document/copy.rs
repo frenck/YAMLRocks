@@ -39,7 +39,7 @@ use crate::roundtrip::anchors::{
     collect_edited_nodes, definitions_before, entry_file, AnchorMap, DefinitionPlace,
 };
 use crate::roundtrip::ast::{
-    same_foot_lines, same_head_lines, BlankRun, Comments, DocumentLayout, HeadComment,
+    same_foot_lines, same_head_lines, BlankRun, Comments, DocumentLayout, FootPlace, HeadComment,
     IncludeSource, Included, IncludedDirectory, IncludedStream, NodeStyle, NodeTag, SecretOrigin,
     SecretsText, SourcePlace, YamlNode, YamlNodeKind,
 };
@@ -1461,7 +1461,7 @@ fn write_in_flow(copy: &mut YamlNode) {
     copy.compact = false;
     if !copy.comments().foot.is_empty() {
         for comment in copy.foot_comments_mut() {
-            comment.in_brackets = true;
+            comment.place = FootPlace::InBrackets;
         }
     }
 }

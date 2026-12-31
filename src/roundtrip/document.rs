@@ -35,7 +35,7 @@ use super::anchors::{
 };
 use super::ast::{
     blank_above_foot, BlankRun, Comments, CommentsView, DirectoryForm, DocumentLayout,
-    EmptyDocument, EmptyDocuments, FootComment, HeadComment, IncludeSource, Included,
+    EmptyDocument, EmptyDocuments, FootComment, FootPlace, HeadComment, IncludeSource, Included,
     IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag, RemovedEntry, SecretOrigin,
     SourcePlace, YamlNode, YamlNodeKind,
 };
@@ -2649,8 +2649,15 @@ impl YAMLRocksNode {
         let in_brackets = !document_root && node.style == NodeStyle::Flow;
         // The new lines go where the old ones were, so the blank lines above
         // the first of those stay. The ones between them went with their lines.
+        // Where the first stood below the `...` of the document, so do they.
         let blank_above = blank_above_foot(written);
+        let below_end = written.first().is_some_and(FootComment::is_below_end);
         let mut foot = foot_comments(foot, in_brackets);
+        if below_end {
+            for comment in &mut foot {
+                comment.place = FootPlace::BelowEnd;
+            }
+        }
         if let Some(first) = foot.first_mut().filter(|_| !in_brackets) {
             first.set_blank_before(blank_above);
         }
@@ -3485,18 +3492,12 @@ pub(crate) fn foot_comments(
     lines: impl IntoIterator<Item = String>,
     in_brackets: bool,
 ) -> Vec<FootComment> {
-    lines
-        .into_iter()
-        .map(|line| FootComment {
-            text: line.into(),
-            unspaced: false,
-            in_brackets,
-            blank_before: 0,
-            whitespace_before: Box::default(),
-            line_end_blanks: Box::default(),
-            column_offset: 0,
-        })
-        .collect()
+    let foot_comment = if in_brackets {
+        FootComment::in_brackets
+    } else {
+        FootComment::below
+    };
+    lines.into_iter().map(foot_comment).collect()
 }
 
 /// Whether the emitter renders a node's foot comment in place: after the last

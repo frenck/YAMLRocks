@@ -1651,7 +1651,7 @@ impl Splicer<'_> {
         // A comment above a closing bracket spreads the collection over
         // lines, which it may not be written on.
         let mut feet = comments.foot.iter().chain(&loaded.foot);
-        if foot_changed && feet.any(|comment| comment.in_brackets) {
+        if foot_changed && feet.any(|comment| comment.is_in_brackets()) {
             return None;
         }
 
@@ -2646,6 +2646,9 @@ impl Splicer<'_> {
         in_flow: bool,
     ) -> Option<()> {
         let old = self.old_value(node, replaced, place, in_flow)?;
+        if self.ends_in_comment_of_entry(node, &old, place) {
+            return None;
+        }
         if !in_flow && self.needs_all_lines(node, &old, place) {
             return self.write_all_lines(node, &old, place);
         }
@@ -2746,6 +2749,32 @@ impl Splicer<'_> {
         }
         let own = below_foot_comments(node).count();
         own > 0 && own > comment_lines_in(self.foot_lines_in_source(old, place))
+    }
+
+    /// Whether the comment that ends `node` is one the source has right below
+    /// the old value, at the column of its entry. A list at the column of its
+    /// key owns such a comment where it ends the document:
+    ///
+    /// ```yaml
+    /// a:
+    /// - 1
+    /// # below the list
+    /// ```
+    ///
+    /// Any other value has it further in. Left where it is, it would be there
+    /// twice.
+    fn ends_in_comment_of_entry(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
+        let Some(own) = below_foot_comments(node).next() else {
+            return false;
+        };
+        let is_list_at_entry = old.form == OldForm::BlockCollection
+            && self.foot_lines_in_source(old, place).is_empty()
+            && !matches!(place, Place::Root);
+
+        is_list_at_entry
+            && comment_lines_below(self.source, self.line_after(old))
+                .first()
+                .is_some_and(|(_, text)| *text == own.text.trim())
     }
 
     /// Whether `node` has more comment lines between its key or dash and its
@@ -3301,7 +3330,7 @@ impl Splicer<'_> {
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
         let mut foot = entry.take_foot_comments();
-        foot.retain(|comment| comment.in_brackets);
+        foot.retain(|comment| comment.is_in_brackets());
         entry.set_foot_comments(foot);
 
         // One block collection for another: the lines between the key and the
@@ -3934,7 +3963,7 @@ pub(super) fn below_foot_comments(node: &YamlNode) -> impl Iterator<Item = &Foot
     node.comments()
         .foot
         .iter()
-        .filter(|comment| !comment.in_brackets)
+        .filter(|comment| !comment.is_in_brackets())
 }
 
 /// The block collection that is the last entry of the block collection

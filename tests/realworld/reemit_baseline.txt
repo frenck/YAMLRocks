@@ -5,15 +5,9 @@
 # byte-for-byte. This is a burn-down list: test_reemits_from_tree fails for a
 # file on it that becomes byte-identical (remove it) and for a file not on it
 # that differs. One ecosystem/repo/path per line, sorted.
-circleci/docs/docs/guides/modules/ROOT/examples/expression-examples/job-filters/multiple-or.yml
-cloud-init/cloud-init/tests/data/filter_cloud_multipart.yaml
 dbt/dbt-core/crates/dbt-cloud-api/openapi-v3.yaml
-docker-compose/haxxnet-examples/examples/authelia/config/configuration.yml
-docker-compose/haxxnet-examples/examples/authelia/config/users_database.yml
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/06-remote_packages.input.yaml
-helm/helm-tool/pkg/provenance/testdata/msgblock.yaml
 home-assistant/renemarc/.github/stale.yml
-kubernetes/kubespray/roles/kubernetes/node-label/tasks/main.yml
 openapi/stripe/latest/openapi.spec3.sdk.yaml
 openapi/stripe/latest/openapi.spec3.yaml
 openapi/stripe/preview/openapi.private_preview.spec3.sdk.yaml

@@ -866,12 +866,18 @@ impl YAMLRocksDocument {
                 "to_tree() requires one document; use loads_all(option=OPT_ROUND_TRIP)",
             ));
         }
-        self.nodes
-            .first()
-            .map(|node| {
-                super::tree::snapshot(py, node, self.root_schema(node), self.resolve_timestamps)
+        let Some(root) = self.nodes.first() else {
+            return Ok(None);
+        };
+
+        let files = (0..self.file_map.len())
+            .map(|file_id| {
+                let name = self.file_name(file_id as u32)?;
+                Some(PyString::new(py, &name).unbind())
             })
-            .transpose()
+            .collect();
+        let schema = self.root_schema(root);
+        super::tree::snapshot(py, root, schema, self.resolve_timestamps, files).map(Some)
     }
 
     /// Return the document as plain Python objects (a resolved snapshot).
@@ -948,7 +954,7 @@ impl YAMLRocksDocument {
     /// failure occurred (``["servers", 1, "port"]``). Unlike item access, which
     /// unwraps a scalar to its plain value, this always returns a positioned node,
     /// so ``.line`` / ``.column`` / ``.file`` / ``.range()`` are available right
-    /// down to a leaf. The position is the value's own (not its key's).
+    /// down to a leaf. The position is the value's own; `.key` has that of its key.
     ///
     /// Returns ``None`` if any segment is absent (a missing key or an out-of-range
     /// index), so a caller can retry with shorter prefixes to fall back to the
@@ -1230,6 +1236,17 @@ impl YAMLRocksDocument {
         self.source = Some(source);
         self.source_start = start;
         Ok(self)
+    }
+
+    /// The name of the file `file_id` stands for, or `None` when that is no file:
+    /// the document was read from a string, or without includes.
+    fn file_name(&self, file_id: u32) -> Option<Cow<'_, str>> {
+        if file_id == ROOT_FILE_ID && !self.root_is_a_file {
+            return None;
+        }
+
+        let path = self.file_map.get(file_id as usize)?;
+        Some(path.to_string_lossy())
     }
 
     /// The scalar `node` as its file has it, or `None` for one an edit wrote.
@@ -2304,6 +2321,9 @@ impl YAMLRocksNode {
     /// Replace this node's value, preserving its comments, anchor, and tag.
     /// A value object that carries a tag of its own (`YAMLRocksTag`,
     /// `YAMLRocksScalar(tag=...)`) brings that tag instead.
+    ///
+    /// On a key this renames it, which leaves handles taken through the old key
+    /// stale. A key the mapping has already is refused with a `ValueError`.
     #[setter]
     fn set_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         self.writable()?;
@@ -2341,18 +2361,53 @@ impl YAMLRocksNode {
         if is_own_place(&target) {
             return Ok(());
         }
-        let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
         if keep_restated(py, &guard, &self.path, None, &target, &mut new_val)? {
             return Ok(());
         }
+        let own = if is_key {
+            refuse_taken_key(py, &guard, &self.path, value, &new_val, &target)?;
+            // A key takes over quotes, but no block style.
+            own.filter(|_| {
+                resolve_path(&guard.nodes, &self.path).is_some_and(|key| !is_block_scalar(key))
+            })
+        } else {
+            own
+        };
         if target.landing.is_some() {
             refuse_too_deep_at(&guard, &self.path, &new_val)?;
         }
         replace_node_at(&mut guard, &self.path, new_val, own, &target)?;
         finish_landing(&mut guard, &target);
         Ok(())
+    }
+
+    /// The cursor on the key of this node's entry, or `None` for a node that has
+    /// no key: the root, a sequence item, and a key itself.
+    ///
+    /// It has a position, a style, an anchor and a tag of its own, and is an
+    /// alias where the key is written as one (`*name : value`). Of a key the
+    /// mapping has twice it is the last one, the entry indexing reads.
+    ///
+    /// Setting its `value` renames the key in place (see
+    /// [`value`](Self::set_value)).
+    #[getter]
+    fn key(&self, py: Python<'_>) -> PyResult<Option<Py<YAMLRocksNode>>> {
+        let doc = read_document(self.root.bind(py))?;
+        resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let Some((PathSeg::Key(step), mapping)) = self.path.split_last() else {
+            return Ok(None);
+        };
+
+        let mut path = mapping.to_vec();
+        path.push(PathSeg::KeyNode(step.clone()));
+        let key = YAMLRocksNode {
+            root: self.root.clone_ref(py),
+            path,
+            merged: self.merged,
+        };
+        Py::new(py, key).map(Some)
     }
 
     /// The node's 1-based source line.
@@ -2386,8 +2441,9 @@ impl YAMLRocksNode {
     ///
     /// Together with [`end_offset`](Self::end_offset) this gives the node's exact
     /// source extent, so the original bytes can be sliced directly
-    /// (`source[node.offset : node.end_offset]`) — something line/column alone
-    /// cannot do without re-deriving offsets.
+    /// (`source[node.offset : node.end_offset]`). It counts the bytes of the
+    /// source as UTF-8, so it does not index a Python `str` with other
+    /// characters than ASCII.
     #[getter]
     fn offset(&self, py: Python<'_>) -> PyResult<usize> {
         let doc = read_document(self.root.bind(py))?;
@@ -2415,15 +2471,7 @@ impl YAMLRocksNode {
     fn file(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let file_id = node.span.file_id;
-        if file_id == ROOT_FILE_ID && !doc.root_is_a_file {
-            return Ok(None);
-        }
-
-        Ok(doc
-            .file_map
-            .get(file_id as usize)
-            .map(|p| p.to_string_lossy().into_owned()))
+        Ok(doc.file_name(node.span.file_id).map(Cow::into_owned))
     }
 
     /// The comment trailing this node, or `None`. The returned text has no
@@ -2827,6 +2875,7 @@ impl YAMLRocksNode {
         self.writable()?;
 
         let mut doc = write_document(self.root.bind(py))?;
+        let reading = doc.reading_at(&self.path);
 
         // A directive's value is written elsewhere: in the file an include
         // read, or as the argument of `!secret`/`!env_var`. Write-back puts an
@@ -2885,9 +2934,14 @@ impl YAMLRocksNode {
         let new_alias = edited_nodes(alias);
         let rebound = first_rebound_alias(document_root, &new_alias, &before);
         let resolves = alias_resolves(document_root, alias);
+        // Read before the undo below, which a failed comparison needs as well.
+        let taken = match resolves {
+            true => slot.repeats_a_key(py, document_root, reading),
+            false => Ok(false),
+        };
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
-        if rebound.is_some() || !resolves {
+        if rebound.is_some() || !resolves || !matches!(taken, Ok(false)) {
             node.kind = old_kind;
             node.set_anchor(old_anchor);
             node.set_tag(old_tag);
@@ -2913,6 +2967,13 @@ impl YAMLRocksNode {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "no anchor '&{}' is defined before this node in the document and file it \
                  is written in",
+                shown(&name)
+            )));
+        }
+        if taken? {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot make this key the alias '*{}': the mapping has the key it \
+                 stands for already. Delete or rename the other entry first",
                 shown(&name)
             )));
         }
@@ -4111,6 +4172,23 @@ impl<'s> PinnedSlot<'s> {
                 _ => None,
             },
         }
+    }
+
+    /// Whether the pinned node is a mapping key, an alias, that reads as the key
+    /// of another entry of its mapping.
+    fn repeats_a_key(&self, py: Python<'_>, root: &YamlNode, reading: Reading) -> PyResult<bool> {
+        let PinnedStep::Key(position) = self.last else {
+            return Ok(false);
+        };
+        let Some(YamlNodeKind::Mapping(pairs)) =
+            descend(root, self.parent).map(|mapping| &mapping.kind)
+        else {
+            return Ok(false);
+        };
+
+        let anchors = build_anchor_map(std::slice::from_ref(root));
+        let key = resolved(&pairs[position].0, &anchors);
+        other_pair_has_key(py, key, pairs, position, reading, &anchors)
     }
 
     /// Mutable counterpart to [`PinnedSlot::get`].
@@ -6258,6 +6336,117 @@ fn insert_pair(
     note_entries_added(container, 1);
     finish_landing(doc, &target);
     Ok(())
+}
+
+/// Fail when `new_key`, about to take the place of the key node at `path` of
+/// `doc`, is the key of another entry of its mapping. `value` is what it was
+/// converted from.
+///
+/// It is compared under the schema of the document and that of the file it is
+/// written in (see [`YAMLRocksDocument::reading_schemas`]): with the key twice
+/// under either, that reader would lose one of the two values.
+fn refuse_taken_key(
+    py: Python<'_>,
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    value: &Bound<'_, PyAny>,
+    new_key: &YamlNode,
+    target: &ValueTarget,
+) -> PyResult<()> {
+    let Some((PathSeg::KeyNode(step), mapping)) = path.split_last() else {
+        return Ok(());
+    };
+    let split = split_document(&doc.nodes, mapping).ok_or_else(stale_node)?;
+    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale_node)?.kind else {
+        return Err(stale_node());
+    };
+    let own = step.position(pairs).ok_or_else(stale_node)?;
+
+    // The new key goes under the tag of the old one, which says how it reads.
+    let mut new_key = new_key.clone();
+    if new_key.tag().is_none() {
+        new_key.set_tag(pairs[own].0.tag().cloned());
+    }
+
+    let anchors = split.anchors().with_files(&doc.file_map);
+    for schema in target.reading_schemas {
+        let reading = Reading {
+            schema,
+            resolve_timestamps: doc.resolve_timestamps,
+        };
+        if other_pair_has_key(py, &new_key, pairs, own, reading, &anchors)? {
+            return Err(taken_key_refusal(value));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an entry of `pairs` other than the one at `own` has the key
+/// `new_key`, as `to_dict()` compares them.
+fn other_pair_has_key<'a>(
+    py: Python<'_>,
+    new_key: &YamlNode,
+    pairs: &'a [(YamlNode, YamlNode)],
+    own: usize,
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> PyResult<bool> {
+    let mut others = pairs
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| *position != own)
+        .map(|(_, (key, _))| key);
+
+    // The text `<<` leads to a merge key too, as it does in a lookup.
+    if matches!(&new_key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") {
+        return Ok(others.any(|key| {
+            is_ast_merge_key(key, anchors) || reads_as_str(resolved(key, anchors), "<<", reading)
+        }));
+    }
+    if let Some(identity) = KeyId::of(new_key, reading) {
+        return Ok(others.any(|key| identity.matches(resolved(key, anchors), reading)));
+    }
+
+    // Collection keys are compared as the built-in tuples they read as, which
+    // runs no code of the caller's.
+    let mut cache = ObjectCache::new();
+    let mut read_key = |key: &YamlNode| {
+        node_to_python_key(
+            py,
+            key,
+            reading.schema,
+            reading.resolve_timestamps,
+            anchors,
+            &mut cache,
+        )
+    };
+    let wanted = read_key(new_key)?;
+    for key in others.filter(|key| key_is_collection(key, anchors)) {
+        if read_key(key)?.bind(py).eq(&wanted)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The error for renaming a key to `key`, which another entry of the mapping
+/// has already.
+fn taken_key_refusal(key: &Bound<'_, PyAny>) -> PyErr {
+    let key = key
+        .repr()
+        .map_or_else(|_| "this key".to_owned(), |repr| repr.to_string());
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "cannot rename this key to {key}: the mapping has that key already. Delete or \
+         rename the other entry first"
+    ))
+}
+
+/// Whether `node` is written as a block scalar (`|` or `>`).
+fn is_block_scalar(node: &YamlNode) -> bool {
+    matches!(
+        node.kind,
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+    )
 }
 
 /// The error for `insert` naming `neighbour`, a key the mapping has only

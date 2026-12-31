@@ -75,16 +75,31 @@ _PARITY_SOURCES = [
     b"list:\n  # above item\n  - a\n  - {k: v}  # flow\n  - [1, 2]\n  - ~\n  - |\n    literal\n",
     b"base: &b {a: 1}\nmerged:\n  <<: *b\n  # after merge\n  c: 3\n# end of file\n",
 ]
-_CURSOR_ATTRS = ("comment", "comment_before", "comment_after", "style", "tag", "anchor")
+_CURSOR_ATTRS = (
+    "comment",
+    "comment_before",
+    "comment_after",
+    "style",
+    "tag",
+    "anchor",
+    "line",
+    "column",
+    "offset",
+    "end_offset",
+    "file",
+)
 
 
 def _assert_matches_cursor(tree, cursor, where):
     """Recursively compare a snapshot node with the cursor at the same position."""
     for attr in _CURSOR_ATTRS:
         assert getattr(tree, attr) == getattr(cursor, attr), f"{where}.{attr}"
+    assert tree.range() == cursor.range(), where
     if tree.kind == "mapping":
         for key, value in tree.value:
-            _assert_matches_cursor(value, cursor[key.value], f"{where}[{key.value!r}]")
+            child = cursor[key.value]
+            _assert_matches_cursor(value, child, f"{where}[{key.value!r}]")
+            assert key.range() == child.key.range(), f"key {key.value!r} of {where}"
     elif tree.kind == "sequence":
         for index, item in enumerate(tree.value):
             _assert_matches_cursor(item, cursor[index], f"{where}[{index}]")
@@ -92,7 +107,7 @@ def _assert_matches_cursor(tree, cursor, where):
 
 @pytest.mark.parametrize("source", _PARITY_SOURCES)
 def test_snapshot_matches_cursor_metadata(source):
-    """Every position reports the same comments, style, tag, and anchor as the live cursor."""
+    """Every position reports the same comments, style, tag, anchor, and place as the live cursor."""
     doc = yamlrocks.loads(source, option=RT)
     _assert_matches_cursor(doc.to_tree(), doc.node, "root")
 
@@ -120,3 +135,56 @@ def test_snapshot_alias_that_is_no_merge_key_is_not_one():
     assert value.kind == "alias"
     assert not value.is_merge_key
     assert doc.to_dict()["y"] == {"<<": 1}
+
+
+def test_snapshot_places_every_key():
+    """The walk over the tree has a position for keys no cursor steps to."""
+    source = "é: 1\na: 1\na: 2\n!secret b: 3\n? [c, {d: 4}]\n: 5\n<<: {e: 6}\n"
+    tree = yamlrocks.loads(source, option=RT).to_tree()
+    keys = [key for key, _ in tree.value]
+
+    assert [key.range() for key in keys] == [
+        (1, 1, 1, 2),
+        (2, 1, 2, 2),
+        (3, 1, 3, 2),
+        (4, 9, 4, 10),
+        (5, 3, 5, 14),
+        (7, 1, 7, 3),
+    ]
+    data = source.encode()
+    assert [data[key.offset : key.end_offset].decode() for key in keys] == [
+        "é",
+        "a",
+        "a",
+        "b",
+        "[c, {d: 4}]",
+        "<<",
+    ]
+    (inner_key, _), *_ = keys[4].value[1].value
+    assert inner_key.range() == (5, 8, 5, 9)
+
+
+def test_snapshot_names_the_file_of_a_key_and_of_its_value(tmp_path):
+    """With an include, the key is in one file and the value in another."""
+    (tmp_path / "main.yaml").write_bytes(b"part: !include part.yaml\n")
+    (tmp_path / "part.yaml").write_bytes(b"\nname: x\n")
+    doc = yamlrocks.load(
+        tmp_path / "main.yaml",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=tmp_path,
+    )
+    ((key, value),) = doc.to_tree().value
+
+    assert key.file == str(tmp_path / "main.yaml")
+    assert key.range() == (1, 1, 1, 5)
+    assert value.file == str(tmp_path / "part.yaml")
+    assert value.range() == (2, 1, 2, 8)
+
+    cursor = doc.node["part"]
+    assert cursor.key.file == key.file
+    assert cursor.file == value.file
+
+
+def test_snapshot_of_a_string_has_no_file():
+    """A document that was read from no file names none."""
+    assert yamlrocks.loads(b"a: 1\n", option=RT).to_tree().file is None

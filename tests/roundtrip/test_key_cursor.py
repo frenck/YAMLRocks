@@ -1,0 +1,212 @@
+"""The cursor on a mapping key, `node.key`: where the key is, and renaming it."""
+
+from typing import Any
+
+import pytest
+
+import reemit
+import yamlrocks
+
+RT = yamlrocks.OPT_ROUND_TRIP
+
+
+def cursor_at(doc: Any, path: tuple[Any, ...]) -> Any:
+    """The cursor at `path` of `doc`."""
+    node = doc.node
+    for step in path:
+        node = node[step]
+    return node
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "text", "range_"),
+    [
+        pytest.param("é: 1\nkey: v\n", ("key",), "key", (2, 1, 2, 4), id="plain"),
+        pytest.param("'a b' : v\n", ("a b",), "'a b'", (1, 1, 1, 6), id="quoted"),
+        pytest.param("!secret k: v\n", ("k",), "k", (1, 9, 1, 10), id="tagged"),
+        pytest.param("&x !t k: v\n", ("k",), "k", (1, 7, 1, 8), id="properties"),
+        pytest.param("a: 1\na: 2\n", ("a",), "a", (2, 1, 2, 2), id="last-duplicate"),
+        pytest.param("a: &x q\n*x : 2\n", ("q",), "*x", (2, 1, 2, 3), id="alias"),
+        pytest.param(
+            "a: &x {q: 1}\nb: *x\n", ("b", "q"), "q", (1, 8, 1, 9), id="behind-an-alias"
+        ),
+        pytest.param(
+            "a: &x {q: 1}\nb: {<<: *x}\n", ("b", "q"), "q", (1, 8, 1, 9), id="merged-in"
+        ),
+        pytest.param(
+            "a: &x {q: 1}\nb: {<<: *x}\n", ("b", "<<"), "<<", (2, 5, 2, 7), id="merge"
+        ),
+        pytest.param("? k\n: v\n", ("k",), "k", (1, 3, 1, 4), id="explicit"),
+        pytest.param(
+            "? [a, b]\n: v\n", (("a", "b"),), "[a, b]", (1, 3, 1, 9), id="collection"
+        ),
+        pytest.param("{a: 1, b}\n", ("b",), "b", (1, 8, 1, 9), id="without-a-value"),
+        pytest.param("[a: 1]\n", (0, "a"), "a", (1, 2, 1, 3), id="flow-pair"),
+        pytest.param("5: x\n", (5,), "5", (1, 1, 1, 2), id="number"),
+        pytest.param(": v\n", (None,), "", (1, 1, 1, 1), id="empty"),
+    ],
+)
+def test_a_key_has_a_place_of_its_own(
+    source: str, path: tuple[Any, ...], text: str, range_: tuple[int, int, int, int]
+) -> None:
+    """The key's range and offsets cover the key as written, its tag and anchor left out."""
+    key = cursor_at(yamlrocks.loads(source, option=RT), path).key
+
+    assert key.range() == range_
+    assert (key.line, key.column) == range_[:2]
+    assert source.encode()[key.offset : key.end_offset].decode() == text
+
+
+def test_a_key_reports_its_own_metadata() -> None:
+    """Tag, anchor, style and value are those of the key, not of its value."""
+    doc = yamlrocks.loads(b"&k !t 'name': &v \"x\"\n", option=RT)
+    key = doc.node["name"].key
+
+    assert (key.value, key.tag, key.anchor, key.style) == ("name", "!t", "k", "single")
+    assert doc.node["name"].anchor == "v"
+
+
+def test_what_is_no_mapping_value_has_no_key() -> None:
+    """The root, a sequence item and a key have no key."""
+    doc = yamlrocks.loads(b"a: [1]\n", option=RT)
+
+    assert doc.node.key is None
+    assert doc.node["a"][0].key is None
+    assert doc.node["a"].key.key is None
+    assert doc["a"].node.key.value == "a"
+
+
+def test_the_key_of_a_stale_cursor_raises() -> None:
+    """A cursor on a deleted entry has no key to give."""
+    doc = yamlrocks.loads(b"a: 1\nb: 2\n", option=RT)
+    node = doc.node["a"]
+    del doc["a"]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = node.key
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "new", "expected"),
+    [
+        pytest.param(
+            "# top\na:   1  # x\nb: 2\n", ("a",), "c", "# top\nc:   1  # x\nb: 2\n"
+        ),
+        pytest.param("a:\n  - 1\n", ("a",), "b", "b:\n  - 1\n"),
+        pytest.param("a: 1\n", ("a",), "b: c", '"b: c": 1\n'),
+        pytest.param("'a': 1\n", ("a",), "b", "'b': 1\n"),
+        pytest.param("'a': 1\n", ("a",), 5, "5: 1\n"),
+        pytest.param('{"a":1,"b":2}', ("a",), "c", '{"c":1,"b":2}'),
+        pytest.param("? |\n  a\n: 1\n", ("a\n",), "b", "b: 1\n"),
+        pytest.param("? >\n  a\n: 1\n", ("a\n",), "b\nc", '"b\\nc": 1\n'),
+        pytest.param("a: 1\na: 2\n", ("a",), "b", "a: 1\nb: 2\n"),
+    ],
+)
+def test_setting_the_value_of_a_key_renames_it(
+    source: str, path: tuple[Any, ...], new: Any, expected: str
+) -> None:
+    """A rename keeps the place, the value, the comments and the quotes."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    cursor_at(doc, path).key.value = new
+
+    assert reemit.emit_both_ways(doc) == expected.encode()
+    assert yamlrocks.loads(expected) == doc.to_dict()
+
+
+def test_renaming_an_alias_key_replaces_only_the_alias() -> None:
+    """A new name in the place of `*x` leaves the anchored value alone."""
+    doc = yamlrocks.loads(b"a: &x q\n*x : 2\n", option=RT)
+
+    doc.node["q"].key.value = "c"
+
+    assert doc.to_yaml() == b"a: &x q\nc : 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "new", "option"),
+    [
+        pytest.param("a: 1\nb: 2\n", ("a",), "b", 0, id="string"),
+        pytest.param("1: a\n2: b\n", (2,), 1.0, 0, id="equal-number"),
+        pytest.param("!!str 1: a\n!!str 2: b\n", ("2",), 1, 0, id="under-its-tag"),
+        pytest.param("a: &x q\n*x : 2\n", ("a",), "q", 0, id="alias-key"),
+        pytest.param("? [a]\n: 1\nb: 2\n", ("b",), ["a"], 0, id="collection"),
+        pytest.param("yes: 1\nb: 2\n", ("b",), True, yamlrocks.OPT_YAML_1_1, id="1.1"),
+        pytest.param("x: &x {}\n<<: *x\nb: 2\n", ("b",), "<<", 0, id="merge-key"),
+    ],
+)
+def test_a_key_the_mapping_has_is_refused(
+    source: str, path: tuple[Any, ...], new: Any, option: int
+) -> None:
+    """A rename never writes a key twice, and leaves the document as it was."""
+    doc = yamlrocks.loads(source, option=RT | option)
+
+    with pytest.raises(ValueError, match="the mapping has that key already"):
+        cursor_at(doc, path).key.value = new
+    assert doc.to_yaml() == source.encode()
+
+
+def test_a_key_the_file_of_the_mapping_has_is_refused(tmp_path: Any) -> None:
+    """A key that is another one here but the same one in its own file is refused too."""
+    (tmp_path / "part.yaml").write_bytes(b"%YAML 1.1\n---\nyes: 1\nb: 2\n")
+    doc = yamlrocks.loads(
+        b"part: !include part.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="the mapping has that key already"):
+        doc.node["part"]["b"].key.value = True
+
+
+def test_a_key_only_a_merge_brings_in_is_free() -> None:
+    """Renaming to a merged key overrides it, as assigning it does."""
+    doc = yamlrocks.loads(b"a: &x {q: 1}\nb: {<<: *x, r: 2}\n", option=RT)
+
+    doc.node["b"]["r"].key.value = "q"
+
+    assert doc.to_yaml() == b"a: &x {q: 1}\nb: {<<: *x, q: 2}\n"
+    assert doc["b"]["q"] == 2
+
+
+def test_the_key_it_already_is_changes_nothing() -> None:
+    """Setting a key to itself keeps the document unedited, also for a repeated key."""
+    source = b"a: 1\n'a': 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["a"].key.value = "a"
+
+    assert doc.to_yaml() == source
+
+
+def test_a_merged_in_key_refuses_a_rename() -> None:
+    """The key of an entry a merge brings in is written elsewhere, so it is read only."""
+    doc = yamlrocks.loads(b"a: &x {q: 1}\nb: {<<: *x}\n", option=RT)
+
+    with pytest.raises(ValueError, match="a merge key"):
+        doc.node["b"]["q"].key.value = "z"
+
+
+def test_a_rename_leaves_older_handles_stale() -> None:
+    """A cursor taken under the old name does not follow the rename."""
+    doc = yamlrocks.loads(b"a: {b: 1}\n", option=RT)
+    node = doc.node["a"]
+
+    node.key.value = "c"
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = node.value
+    assert doc.node["c"]["b"].value == 1
+
+
+def test_a_key_becomes_an_alias_only_when_it_stays_unique() -> None:
+    """`make_alias` on a key is held to the same rule as a rename."""
+    source = b"a: &x q\nq: 1\nr: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="has the key it stands for already"):
+        doc.node["r"].key.make_alias("x")
+    assert doc.to_yaml() == source
+
+    del doc["q"]
+    doc.node["r"].key.make_alias("x")
+    assert doc.to_yaml() == b"a: &x q\n*x : 2\n"

@@ -766,11 +766,14 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 
 | Member             | Description                                                                                                                 |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `value`            | The resolved Python value; assignable (keeps comments, anchor, tag).                                                        |
+| `value`            | The resolved Python value; assignable (keeps comments, anchor, tag). On a key, assigning renames it.                        |
+| `key`              | The `YAMLRocksNode` on the key of this entry, or `None` for the root, a sequence item, and a key.                           |
 | `comment`          | Inline comment trailing the value, bare of `#`; assignable, `None` to clear.                                                |
 | `comment_before`   | Standalone comment line(s) above the node; assignable, `None` to clear.                                                     |
 | `line` / `column`  | 1-based source position.                                                                                                    |
 | `range()`          | `(start_line, start_col, end_line, end_col)`, all 1-based, for underlining the span.                                        |
+| `offset`           | 0-based byte offset of the first source character, in the source as UTF-8.                                                  |
+| `end_offset`       | 0-based byte offset just past the last source character.                                                                    |
 | `file`             | Source file path, or `None` for a node written in a string or bytes, and without includes.                                  |
 | `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`. Assignable on a scalar, see below.   |
 | `anchor`           | Anchor name (`&name`), or `None`; assignable. Unique; `None` clears. Refused on an alias, or while an alias uses it.        |
@@ -789,6 +792,10 @@ set is written on the directive's line. The comments and tag inside the included
 file stay there. A directive is a single line, so it takes a `comment_after` only
 as the root of a document in its own file: the root file, or a file an
 `!include_dir_*` directive reads.
+
+`key` is how you get the position of a key, and how you rename it: see
+[the key of an entry](/guides/round-trip/#the-key-of-an-entry). A new name the
+mapping has already raises `ValueError`.
 
 Assigning a `!secret` or `!env_var` the `value` it already resolved to keeps the
 directive. A different value replaces it. See
@@ -846,20 +853,26 @@ node's value and presentation metadata at once. Where a
 [`YAMLRocksNode`](#yamlrocksnode) cursor looks its node up from the root on each
 access, a snapshot owns its children, so walking a large document is a single
 pass. Each node reports the same comments, style, tag, and anchor a cursor at
-that position does. The snapshot does not change when the document is edited
-afterwards.
+that position does, and the same source position. Mapping keys are nodes too, so
+this is the way to get the position of every key, a repeated one included. The
+snapshot does not change when the document is edited afterwards.
 
-| Member           | Description                                                                                                                                                                   |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind`           | `scalar`, `sequence`, `mapping`, or `alias`.                                                                                                                                  |
-| `value`          | A scalar's resolved Python value, a tuple of child nodes, a tuple of `(key, value)` node pairs, or an alias's anchor name.                                                    |
-| `comment`        | Inline comment trailing the value, bare of `#`, or `None`.                                                                                                                    |
-| `comment_before` | Standalone comment line(s) above the node, or `None`. For a mapping value, the comment above its key.                                                                         |
-| `comment_after`  | Trailing comment block of a collection (above a flow one's bracket) or the root, or `None`.                                                                                   |
-| `style`          | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                                                                        |
-| `anchor`         | Anchor name (`&name`), or `None`.                                                                                                                                             |
-| `tag`            | Explicit tag (`!!str`, `!custom`), or `None`.                                                                                                                                 |
-| `is_merge_key`   | `True` for a merge key: an untagged plain `<<`, a scalar or empty key tagged `!!merge` (quoted or not), or an alias key to one. An untagged quoted `"<<"` is an ordinary key. |
+| Member            | Description                                                                                                                                                                   |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`            | `scalar`, `sequence`, `mapping`, or `alias`.                                                                                                                                  |
+| `value`           | A scalar's resolved Python value, a tuple of child nodes, a tuple of `(key, value)` node pairs, or an alias's anchor name.                                                    |
+| `comment`         | Inline comment trailing the value, bare of `#`, or `None`.                                                                                                                    |
+| `comment_before`  | Standalone comment line(s) above the node, or `None`. For a mapping value, the comment above its key.                                                                         |
+| `comment_after`   | Trailing comment block of a collection (above a flow one's bracket) or the root, or `None`.                                                                                   |
+| `style`           | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                                                                        |
+| `anchor`          | Anchor name (`&name`), or `None`.                                                                                                                                             |
+| `tag`             | Explicit tag (`!!str`, `!custom`), or `None`.                                                                                                                                 |
+| `is_merge_key`    | `True` for a merge key: an untagged plain `<<`, a scalar or empty key tagged `!!merge` (quoted or not), or an alias key to one. An untagged quoted `"<<"` is an ordinary key. |
+| `line` / `column` | 1-based source position.                                                                                                                                                      |
+| `range()`         | `(start_line, start_col, end_line, end_col)`, all 1-based.                                                                                                                    |
+| `offset`          | 0-based byte offset of the first source character, in the source as UTF-8.                                                                                                    |
+| `end_offset`      | 0-based byte offset just past the last source character.                                                                                                                      |
+| `file`            | Source file path, or `None` for a node written in a string or bytes, and without includes.                                                                                    |
 
 Aliases and merge keys are kept as written, so the caller decides whether to
 expand them. A document wrapping several documents raises `ValueError`; load

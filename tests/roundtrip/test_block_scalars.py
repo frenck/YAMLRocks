@@ -513,6 +513,21 @@ def test_a_comment_on_the_colon_of_an_explicit_key_is_written_once(
             {"a": "t\n", "b": "t\n"},
             id="comment-further-in",
         ),
+        pytest.param(
+            b"a:\n  # h\n  |+\n    t\n\nb: 1",
+            {"a": "t\n\n", "b": "t\n\n"},
+            id="kept-line-breaks-at-the-end-of-a-file-without-one",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  m: |+\n    t\n\nb: 1",
+            {"a": {"m": "t\n\n"}, "b": {"m": "t\n\n"}},
+            id="in-a-mapping-at-the-end-of-a-file-without-a-line-break",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  |-\n    t\nb: 1",
+            {"a": "t", "b": "t"},
+            id="stripped-at-the-end-of-a-file-without-a-line-break",
+        ),
     ],
 )
 def test_a_copied_block_scalar_does_not_read_on_into_the_lines_below(

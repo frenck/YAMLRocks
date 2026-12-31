@@ -2816,14 +2816,25 @@ impl Splicer<'_> {
         };
         // A block scalar at its end reads on through the lines below, which
         // stay as they are.
+        let mut adds_last_line_break = false;
         if let Some(text) = last_block_scalar_text(node) {
-            let line_end = end + first_line(&self.source[end..]).len();
-            let next_line = line_end + line_break_at(self.source, line_end).len();
+            let source = self.source;
+            let line_end = end + first_line(&source[end..]).len();
+            let next_line = line_end + line_break_at(source, line_end).len();
             if !self.ends_block_scalar_alike_from(text, next_line, place) {
                 return None;
             }
+            // At the end of a file without a line break, a text ending in one
+            // gives the file its last line break.
+            adds_last_line_break =
+                line_end == source.len() && !source.ends_with(['\n', '\r']) && text.ends_with('\n');
         }
-        self.write_over_lines(&text, start, end)
+
+        self.write_over_lines(&text, start, end)?;
+        if adds_last_line_break {
+            self.output.extend_from_slice(self.line_break.as_bytes());
+        }
+        Some(())
     }
 
     /// The text of a block entry that holds `node`, from behind its `key:` or

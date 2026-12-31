@@ -1940,34 +1940,19 @@ def test_changing_an_anchor_only_aliases_after_a_redefinition_use_is_allowed(nam
     assert yamlrocks.loads(doc.to_yaml()) == {"p": 0, "a": {"c": 1}, "bad": 1}
 
 
-def test_setting_an_anchor_that_would_take_over_an_alias_is_refused():
-    """A new ``&x`` between an alias and the ``&x`` it means would capture it, so it is refused."""
-    # The first `&x` sits on a complex key, which the duplicate-name check
-    # cannot see, so this is the alias guard at work.
-    src = b"? &x [a]\n: 1\nm: 0\nb: *x\n"
-    doc = load(src)
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"setting anchor '&x' on this node would make the alias '\*x' at line 4, "
-            r"column 4 read this node instead of the earlier '&x' it reads now"
-        ),
-    ):
-        doc.node["m"].anchor = "x"
-
-    assert doc.node["m"].anchor is None
-    assert doc.to_yaml() == src
-
-
-def test_setting_an_anchor_name_already_defined_is_refused_before_it_can_capture():
-    """A plain ``&x`` defined earlier is caught by the duplicate-name rule first."""
-    src = b"a: &x 1\nm: 0\nb: *x\n"
+@pytest.mark.parametrize(
+    "src",
+    [b"a: &x 1\nm: 0\nb: *x\n", b"? &x [a]\n: 1\nm: 0\nb: *x\n"],
+    ids=["value", "collection_key"],
+)
+def test_setting_an_anchor_name_already_defined_is_refused_before_it_can_capture(src):
+    """An ``&x`` defined earlier, on a collection key too, is caught by the duplicate-name rule first."""
     doc = load(src)
 
     with pytest.raises(ValueError, match="already used by another node"):
         doc.node["m"].anchor = "x"
 
+    assert doc.node["m"].anchor is None
     assert doc.to_yaml() == src
 
 

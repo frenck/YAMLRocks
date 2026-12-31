@@ -32,8 +32,8 @@ use super::indexed::DocumentTree;
 
 /// The path of the definition the alias at `path` refers to: the nearest
 /// `&name` before it in document order. `None` when `path` is not an alias,
-/// its anchor is undefined, or the definition sits somewhere a path cannot
-/// address (inside a complex key).
+/// its anchor is undefined, or the definition sits below an alias key that
+/// refers to nothing, where no path leads.
 ///
 /// The path leads to that very node, also when it is the value of a key
 /// repeated later in its mapping, which a lookup by that key would not reach.
@@ -52,7 +52,7 @@ pub(crate) fn alias_target_path(
 }
 
 /// The path from `root` to the node `target` (compared by identity), or `None`
-/// when no addressable position holds it (inside a collection used as a key).
+/// when no path leads there (below an alias key that refers to nothing).
 ///
 /// An entry keyed by an alias (`*k : v`) is stepped into by the key its
 /// definition reads as, so the anchors are indexed the first time the walk
@@ -97,14 +97,10 @@ impl<'a> NodePathWalk<'a> {
                             continue;
                         };
 
-                        // The key node first: an anchor may sit on it. A
-                        // collection key is no addressable position, and
-                        // neither is anything in it.
-                        if !step.is_collection() {
-                            prefix.push(PathSeg::KeyNode(step.clone()));
-                            self.visit(key, prefix);
-                            prefix.pop();
-                        }
+                        // The key node first: an anchor may sit on it.
+                        prefix.push(PathSeg::KeyNode(step.clone()));
+                        self.visit(key, prefix);
+                        prefix.pop();
                         prefix.push(PathSeg::Key(step));
                         self.visit(value, prefix);
                         prefix.pop();
@@ -233,7 +229,8 @@ pub(crate) fn seg_order(node: Option<&YamlNode>, seg: &PathSeg) -> usize {
 }
 
 /// The path to the node carrying `&name` in the first document, by document
-/// order (the first match wins; well-formed documents have unique anchors).
+/// order (the first match wins; well-formed documents have unique anchors). A
+/// collection used as a key is searched too, as `node.key` leads there.
 pub(crate) fn find_anchor_path(
     roots: &[YamlNode],
     name: &str,
@@ -272,7 +269,7 @@ fn walk_anchor_inner(
         *found = Some(prefix.clone());
         return;
     }
-    for_each_child(node, steps, prefix, &mut |child, p| {
+    visit_children(node, steps, prefix, true, &mut |child, p| {
         walk_anchor(child, name, steps, p, found)
     });
 }
@@ -353,13 +350,13 @@ fn collect_alias_paths_to(
     });
 }
 
-/// Visit each child of `node` that anchor/alias traversal can address: a mapping
+/// Visit each child of `node` that `anchors` and `aliases` list: a mapping
 /// key node (`PathSeg::KeyNode`), its value (`PathSeg::Key`), and a sequence
 /// element (`PathSeg::Index`), pushing the segment onto `prefix` for the call.
 /// The key is visited before its value, matching document order. Scalar, null
-/// and alias keys are addressable (an alias key by the key its definition
-/// reads as). Of an entry keyed by a collection, or by an alias of one, only
-/// the value is: the key node itself, and what is inside it, is skipped.
+/// and alias keys are listed (an alias key by the key its definition reads
+/// as). Of an entry keyed by a collection, or by an alias of one, only the
+/// value is: the key node itself, and what is inside it, is skipped.
 ///
 /// Every entry is visited, a key repeated later in its mapping too: its step
 /// names its own key node (see [`KeyStep`]), so an anchor on a shadowed entry
@@ -370,6 +367,18 @@ pub(crate) fn for_each_child(
     prefix: &mut Vec<PathSeg>,
     visit: &mut dyn FnMut(&YamlNode, &mut Vec<PathSeg>),
 ) {
+    visit_children(node, steps, prefix, false, visit);
+}
+
+/// The walk of [`for_each_child`], which visits a collection key as well when
+/// `collection_keys` is set.
+fn visit_children(
+    node: &YamlNode,
+    steps: &EntrySteps<'_>,
+    prefix: &mut Vec<PathSeg>,
+    collection_keys: bool,
+    visit: &mut dyn FnMut(&YamlNode, &mut Vec<PathSeg>),
+) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             for (position, (key, val)) in pairs.iter().enumerate() {
@@ -378,7 +387,7 @@ pub(crate) fn for_each_child(
                 };
 
                 // The key node first: an anchor may sit on it (`&a foo: bar`).
-                if !step.is_collection() {
+                if collection_keys || !step.is_collection() {
                     prefix.push(PathSeg::KeyNode(step.clone()));
                     visit(key, prefix);
                     prefix.pop();
@@ -1781,6 +1790,12 @@ impl<'a> AnchorMap<'a> {
         let expanded = self.aliases_expanded.get().saturating_add(nodes);
         self.aliases_expanded.set(expanded);
         expanded <= crate::limits::MAX_NODES
+    }
+
+    /// Start another read with this map: it gets the whole budget again.
+    pub(crate) fn start_read(&self) {
+        self.copies_left.0.set(crate::limits::MAX_NODES);
+        self.aliases_expanded.set(0);
     }
 
     /// Start this map's count where the map of an earlier document of the

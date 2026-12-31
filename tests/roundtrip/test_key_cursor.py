@@ -307,3 +307,57 @@ def test_aliases_of_one_nan_inside_keys_are_the_same_key() -> None:
     with pytest.raises(ValueError, match="stands for already"):
         doc.node[("a",)].key[0].make_alias("x")
     assert doc.to_yaml() == source
+
+
+# -- Anchors on and in a collection key ---------------------------------------
+
+
+def test_an_anchor_set_on_a_collection_key_can_be_aliased() -> None:
+    """`make_alias` finds an anchor on a collection key, and one inside it."""
+    doc = yamlrocks.loads(b"? [a]\n: 1\nuse: 2\nitem: 3\n", option=RT)
+    key = doc.node[("a",)].key
+    key.anchor = "whole"
+    key[0].anchor = "part"
+
+    doc.node["use"].make_alias("whole")
+    doc.node["item"].make_alias("part")
+
+    assert doc.to_yaml() == b"? &whole [&part a]\n: 1\nuse: *whole\nitem: *part\n"
+    assert doc.to_dict() == {("a",): 1, "use": ["a"], "item": "a"}
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["on", "inside"])
+def test_an_anchor_name_of_a_collection_key_is_taken(inside: bool) -> None:
+    """A second node can't get the anchor name a collection key uses."""
+    doc = yamlrocks.loads(b"? [a]\n: 1\nb: 2\n", option=RT)
+    key = doc.node[("a",)].key
+    (key[0] if inside else key).anchor = "x"
+
+    with pytest.raises(ValueError, match="already used"):
+        doc.node["b"].anchor = "x"
+
+
+def test_a_target_in_a_collection_key_is_found() -> None:
+    """`target` leads to a definition that is a collection key, or in one."""
+    source = b"? &x [&y a, *y]\n: 1\nwhole: *x\npart: *y\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    whole, part = doc.node["whole"].target, doc.node["part"].target
+    inner = doc.node[("a", "a")].key[1].target
+    assert whole is not None
+    assert part is not None
+    assert inner is not None
+    assert (whole.anchor, whole.value) == ("x", ["a", "a"])
+    assert (part.anchor, part.offset) == ("y", source.index(b"a"))
+    assert inner.offset == part.offset
+
+
+def test_a_large_key_is_checked_with_a_budget_for_each_read() -> None:
+    """A key `to_dict()` reads can be edited, though the check reads it more than once."""
+    aliases = ", ".join(["*b"] * 6000)
+    source = f"b: &b [{', '.join('a' * 1000)}]\n? [q, {aliases}]\n: 1\n? [z]\n: 2\n"
+    doc = yamlrocks.loads(source.encode(), option=RT)
+    key = next(key for key in doc.to_dict() if key[0] == "q")
+
+    doc.node[key].key[0].value = "r"
+    assert doc.to_yaml() == source.replace("[q", "[r").encode()

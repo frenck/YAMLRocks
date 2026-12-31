@@ -6440,6 +6440,7 @@ fn other_pair_has_key<'a>(
     // Collection keys are compared as the built-in tuples they read as, which
     // runs no code of the caller's. They share a cache, as in `to_dict()`: two
     // aliases of one `.nan` are the same object there, and so the same key.
+    anchors.start_read();
     let mut cache = ObjectCache::new();
     let wanted = read_key(py, new_key, reading, anchors, &mut cache)?;
     for key in others.filter(|key| key_is_collection(key, anchors)) {
@@ -6482,12 +6483,7 @@ fn keys_around<'s>(
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let read = readings
             .into_iter()
-            .map(|reading| {
-                Ok((
-                    reading,
-                    read_key(py, key, reading, &anchors, &mut ObjectCache::new())?,
-                ))
-            })
+            .map(|reading| Ok((reading, read_whole_key(py, key, reading, &anchors)?)))
             .collect::<PyResult<_>>()?;
         keys.push(KeyAround { steps, read });
     }
@@ -6510,7 +6506,7 @@ fn repeats_a_key_around(py: Python<'_>, root: &YamlNode, keys: &[KeyAround<'_>])
 
         let anchors = build_anchor_map(std::slice::from_ref(root));
         for (reading, before) in read {
-            let is_unchanged = read_key(py, key, *reading, &anchors, &mut ObjectCache::new())?
+            let is_unchanged = read_whole_key(py, key, *reading, &anchors)?
                 .bind(py)
                 .eq(before)?;
             if !is_unchanged && other_pair_has_key(py, key, pairs, position, *reading, &anchors)? {
@@ -6537,6 +6533,17 @@ fn read_key(
         anchors,
         cache,
     )
+}
+
+/// [`read_key`] as a read of its own, with the whole alias budget.
+fn read_whole_key(
+    py: Python<'_>,
+    key: &YamlNode,
+    reading: Reading,
+    anchors: &AnchorMap<'_>,
+) -> PyResult<Py<PyAny>> {
+    anchors.start_read();
+    read_key(py, key, reading, anchors, &mut ObjectCache::new())
 }
 
 /// Run `replace`, which replaces the node at `path` of `doc`. When that makes a
@@ -9022,8 +9029,7 @@ impl<'d> Contents<'d> {
             .or_else(|| node_path(root, node, self.reading))
             .ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
-                    "this node is inside a collection used as a mapping key, where no \
-                     cursor can reach it",
+                    "this node is in a place no cursor can reach",
                 )
             })?;
 

@@ -1437,8 +1437,7 @@ len(defaults.aliases)  # 2  (the `<<: *d` merge and `staging: *d`)
 
 The value is a list because the same name can be defined more than once: YAML
 lets a document define a name again, and with includes every file has anchors
-of its own. The list holds the definitions the node cursor can reach, across
-files and in source order, so it does not tell you which one a given alias
+of its own. The list holds the definitions across files and in source order, so it does not tell you which one a given alias
 reads. Ask the definition for its `aliases`, or the alias node for its
 `target`, for that:
 
@@ -1453,10 +1452,9 @@ redefined = yamlrocks.loads(
 [len(node.aliases) for node in redefined.anchors["x"]]  # [1, 1]
 ```
 
-`anchors` and `aliases` only see nodes the cursor can reach. An alias used as a
-key (`*x : value`) is one of them, listed under the definition it reads as, and
-so is the value under a collection used as a mapping key. The collection key
-itself is left out: its own anchor (`? &x [a]`), an alias standing for it, and
+`anchors` and `aliases` do not list every node. An alias used as a key
+(`*x : value`) is listed, under the definition it reads as, and so is the value
+under a collection used as a mapping key. The collection key itself is left out: its own anchor (`? &x [a]`), an alias standing for it, and
 whatever is inside it (`? [*x]`). So an empty `aliases` list does not prove that
 an anchor is unused; the edit guards below still see those aliases.
 

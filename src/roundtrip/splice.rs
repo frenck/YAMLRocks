@@ -2798,6 +2798,13 @@ impl Splicer<'_> {
     /// comments that end it: `node` took those over.
     fn write_all_lines(&mut self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> Option<()> {
         let (start, column) = self.entry_text_start(old, place)?;
+        // A comment on the `:` of an explicit key is one the new value holds
+        // above that `:`, and the line of the `:` stays: it would be there
+        // twice.
+        let behind_indicator = first_line(&self.source[start..old.range.start]);
+        if place.has_explicit_key() && behind_indicator.trim_start().starts_with('#') {
+            return None;
+        }
         let mut entry = node.clone();
         self.keep_comments_around(start, old, place, &mut entry)?;
 
@@ -2807,7 +2814,27 @@ impl Splicer<'_> {
             0 => old.range.end,
             foot_length => self.line_after(old) + foot_length,
         };
-        self.write_over_lines(&text, start, end)
+        // A block scalar at its end reads on through the lines below, which
+        // stay as they are.
+        let mut adds_last_line_break = false;
+        if let Some(text) = last_block_scalar_text(node) {
+            let source = self.source;
+            let line_end = end + first_line(&source[end..]).len();
+            let next_line = line_end + line_break_at(source, line_end).len();
+            if !self.ends_block_scalar_alike_from(text, next_line, place) {
+                return None;
+            }
+            // At the end of a file without a line break, a text ending in one
+            // gives the file its last line break.
+            adds_last_line_break =
+                line_end == source.len() && !source.ends_with(['\n', '\r']) && text.ends_with('\n');
+        }
+
+        self.write_over_lines(&text, start, end)?;
+        if adds_last_line_break {
+            self.output.extend_from_slice(self.line_break.as_bytes());
+        }
+        Some(())
     }
 
     /// The text of a block entry that holds `node`, from behind its `key:` or

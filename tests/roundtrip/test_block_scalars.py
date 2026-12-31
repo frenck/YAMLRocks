@@ -444,3 +444,99 @@ def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
         assert yamlrocks.loads(output) == expected
         assert b"# c" not in output
         assert (b"# d" in output) is stays
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"? k\n: # c\n    m: 1\n   # d\n", id="mapping"),
+        pytest.param(b"? k\n: # c\n    - 1\n   # d\n", id="list"),
+        pytest.param(b"? k\n: # c\n    x\n   # d\n", id="text"),
+        pytest.param(b"? k\n: # c\n    m: 1\n  # d\n", id="comment-at-the-text"),
+        pytest.param(b"? k\n: # c\n    m: 1\n\n   # d\n", id="below-a-blank-line"),
+        pytest.param(b"- ? k\n  : # c\n      m: 1\n    # d\n", id="in-a-list-item"),
+    ],
+)
+@pytest.mark.parametrize("text", ["one\ntwo\n", "x\n\n"])
+def test_a_text_set_behind_a_commented_colon_leaves_the_comment_below_it_out(
+    source: bytes, text: str
+) -> None:
+    """A text over several lines set there does not take in the comment below it."""
+    doc = yamlrocks.loads(source, option=RT)
+    holder = doc[0] if source.startswith(b"-") else doc
+
+    holder["k"] = text
+
+    output = reemit.emit_both_ways(doc)
+    assert yamlrocks.loads(output) == doc.to_dict()
+    assert output.count(b"# c") == 1
+    assert output.count(b"# d") == 1
+
+
+@pytest.mark.parametrize("value", [[1], {"a": 1}, "x"], ids=["list", "mapping", "text"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"? k\n: # c\n    m: 1\n", id="on-the-colon"),
+        pytest.param(b"? k\n# h\n: # c\n    m: 1\n", id="above-and-on-the-colon"),
+    ],
+)
+def test_a_comment_on_the_colon_of_an_explicit_key_is_written_once(
+    source: bytes, value: object
+) -> None:
+    """A value set behind a commented `:` does not bring that comment a second time."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert yamlrocks.loads(output) == {"k": value}
+    assert output.count(b"# c") == 1
+    assert output.count(b"# h") == source.count(b"# h")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a:\n  # h\n  |+\n    t\n\nb: 1\n\n   # d\n",
+            {"a": "t\n\n", "b": "t\n\n"},
+            id="kept-line-breaks-above-a-blank-line",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  |\n    t\nb: 1\n\n      \n",
+            {"a": "t\n", "b": "t\n"},
+            id="line-of-blanks-further-in",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  |\n    t\nb:\n    m: 1\n   # d\n",
+            {"a": "t\n", "b": "t\n"},
+            id="comment-further-in",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  |+\n    t\n\nb: 1",
+            {"a": "t\n\n", "b": "t\n\n"},
+            id="kept-line-breaks-at-the-end-of-a-file-without-one",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  m: |+\n    t\n\nb: 1",
+            {"a": {"m": "t\n\n"}, "b": {"m": "t\n\n"}},
+            id="in-a-mapping-at-the-end-of-a-file-without-a-line-break",
+        ),
+        pytest.param(
+            b"a:\n  # h\n  |-\n    t\nb: 1",
+            {"a": "t", "b": "t"},
+            id="stripped-at-the-end-of-a-file-without-a-line-break",
+        ),
+    ],
+)
+def test_a_copied_block_scalar_does_not_read_on_into_the_lines_below(
+    source: bytes, expected: dict
+) -> None:
+    """A copy that brings comment lines above it still ends where its text ends."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["b"] = doc.node["a"]
+
+    output = reemit.emit_both_ways(doc)
+    assert yamlrocks.loads(output) == expected

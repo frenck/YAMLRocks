@@ -297,3 +297,13 @@ def test_an_alias_inside_a_key_does_not_repeat_another_key() -> None:
     with pytest.raises(ValueError, match="stands for already"):
         doc.node[("a",)].key[0].make_alias("x")
     assert doc.to_yaml() == source
+
+
+def test_aliases_of_one_nan_inside_keys_are_the_same_key() -> None:
+    """Two aliases of one `.nan` read as the same object, so `to_dict()` keeps one key."""
+    source = b"x: &x .nan\n? [a]\n: 1\n? [*x]\n: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="stands for already"):
+        doc.node[("a",)].key[0].make_alias("x")
+    assert doc.to_yaml() == source

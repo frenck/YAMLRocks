@@ -7134,6 +7134,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // An item an edit added has no text to write over, and its replacement
     // is as new as it was.
     let added = target.is_added();
+    // Read here: taking its comments below marks the target as unedited.
+    let was_modified = target.modified;
     let replaced = target.replaced_text();
     // The new value starts on the line the old one did, its anchor and tag
     // stay on the line they were written, as they stay with the position. Ones
@@ -7203,7 +7205,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
             // text it stands in the place of.
             let has_no_text = match &replaced {
                 Some(loaded) => loaded.range.is_empty(),
-                None => !target.modified && target.end_offset <= target.span.offset,
+                None => !was_modified && target.end_offset <= target.span.offset,
             };
             let is_left_out = matches!(target.kind, YamlNodeKind::Null) && has_no_text;
             let written = if is_left_out {

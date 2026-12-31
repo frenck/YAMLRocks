@@ -3051,10 +3051,13 @@ impl RoundTripEmitter {
                 self.emit_inline_key_alone(key, indent);
 
                 // An anchor or a tag alone is the whole entry here (`{!t}`),
-                // with nothing behind it to part it from.
+                // with nothing behind it to part it from. The blanks its
+                // source has there are the collection's, written with it.
                 let has_properties = key.anchor().is_some() || key.tag().is_some();
-                if is_loaded_empty_key(key) && has_properties && self.buf.ends_with(b" ") {
-                    self.buf.pop();
+                if is_loaded_empty_key(key) && has_properties {
+                    while self.buf.ends_with(b" ") || self.buf.ends_with(b"\t") {
+                        self.buf.pop();
+                    }
                 }
             }
         }

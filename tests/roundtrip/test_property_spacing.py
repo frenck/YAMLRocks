@@ -147,3 +147,33 @@ def test_a_value_assigned_twice_keeps_the_blanks_behind_the_tag() -> None:
     doc["key"] = "changed"
 
     assert reemit.emit_from_tree(doc) == b"key: !t  changed\nother: 1\n"
+
+
+def test_a_comment_set_between_two_assignments_keeps_the_blanks() -> None:
+    """A comment on the null assigned in between does not make it one the source left out."""
+    doc = yamlrocks.loads(b"key: !t  value\nother: 1\n", option=RT)
+
+    doc["key"] = None
+    doc.node["key"].comment = "note"
+    doc["key"] = "changed"
+
+    assert reemit.emit_from_tree(doc) == b"key: !t  changed # note\nother: 1\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"{!t   }\n", id="tag"),
+        pytest.param(b"{&a   }\n", id="anchor"),
+        pytest.param(b"{!t   , b}\n", id="in-front-of-a-comma"),
+    ],
+)
+def test_a_flow_key_of_properties_alone_keeps_the_blanks_behind_it(
+    source: bytes,
+) -> None:
+    """The blanks behind a key that is only an anchor or a tag survive every rebuild."""
+    once = reemit.emit_from_tree(yamlrocks.loads(source, option=RT))
+    twice = reemit.emit_from_tree(yamlrocks.loads(once, option=RT))
+
+    assert once == source
+    assert twice == source

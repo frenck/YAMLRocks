@@ -1271,8 +1271,8 @@ def test_a_rebuild_gives_every_item_of_a_commented_list_a_line() -> None:
         pytest.param(
             '{&k "a":1}\n',
             lambda doc: setattr(doc.anchors["k"][0], "value", "b"),
-            "{&k b: 1}\n",
-            id="plain-key-in-the-place-of-a-quoted-one",
+            '{&k "b":1}\n',
+            id="key-in-the-place-of-a-quoted-one",
         ),
         pytest.param(
             '{"a":1, b:[2]}\n',

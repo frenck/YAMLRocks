@@ -71,3 +71,11 @@ block sequence that has entries and is written in the file itself, and at the
 document root, so the setter takes one there. Below the root it raises
 `ValueError` on anything else: a scalar, a flow or empty collection, or a node
 an include directive brought in. Clearing it with `None` always works.
+
+_Update (2026-12-31):_ a mapping key has a cursor too. `node.key` stands on the key
+of the entry, which gives it a position, a tag and a style of its own, and setting
+its `value` renames the key in place. A key the mapping has already is refused, as
+`insert()` refuses it. Indexing reaches one entry per key, so it is not a way to
+see every key: a repeated one is only reached at its last entry. That walk is
+`to_tree()`, whose nodes carry the same positions. A separate walk method, and a
+public token stream, were left out: `to_tree()` visits every key already.

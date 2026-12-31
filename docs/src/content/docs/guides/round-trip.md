@@ -1079,6 +1079,7 @@ Every `YAMLRocksNode` exposes the same attributes, whatever it points at:
 | Attribute         | Meaning                                                                        |
 | ----------------- | ------------------------------------------------------------------------------ |
 | `value`           | the resolved Python value (scalar, `dict`, or `list`)                          |
+| `key`             | the cursor on the key of this entry, or `None` where there is no key           |
 | `comment`         | the inline comment trailing the value, or `None`                               |
 | `comment_before`  | the standalone comment line(s) above the node, or `None`                       |
 | `comment_after`   | the trailing comment block after the node (a block's foot), or `None`          |
@@ -1304,6 +1305,114 @@ doc.to_yaml()
 # b"port: '8443'  # the http port\n"
 ```
 
+## The key of an entry
+
+A cursor stands on a value, so `line`, `range()`, `tag`, and the rest are those of
+the value. `key` is the cursor on the key of the same entry:
+
+```python
+import yamlrocks
+
+source = b"""\
+wifi:
+  ssid: home  # upstairs
+  !secret psk: s3cret
+"""
+
+doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+ssid = doc.node["wifi"]["ssid"]
+ssid.range()  # (2, 9, 2, 13)  the value
+ssid.key.range()  # (2, 3, 2, 7)  the key
+source[ssid.key.offset : ssid.key.end_offset]  # b'ssid'
+doc.node["wifi"]["psk"].key.tag  # '!secret'
+```
+
+The position covers the key itself, without its tag and anchor, as it does for a
+value. The root, a sequence item, and a key have no key: there it is `None`. For a
+key a merge key (`<<`) brings in, it is the key where that is written. In a
+document with includes, `key.file` is the file the key is in, and `file` the one
+the value is in. Comments go with the value: read and set them there.
+
+### Renaming a key
+
+Set the `value` of the key. The entry keeps its place, its value, its comments,
+and the quotes around the key:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b'"host": a  # primary\nport: 80\n', option=yamlrocks.OPT_ROUND_TRIP
+)
+
+doc.node["host"].key.value = "address"
+print(doc.to_yaml().decode())
+# "address": a  # primary
+# port: 80
+
+try:
+    doc.node["address"].key.value = "port"
+except ValueError as err:
+    print(err)
+# cannot rename this key to 'port': the mapping has that key already. Delete or rename the other entry first
+```
+
+A key elsewhere can read the node you edit, through an alias (`*x : value`) or
+because it is a collection the node is in (`? [a]`). Setting `value` or calling
+`make_alias` also raises `ValueError` when that would give such a key a name its
+mapping has already.
+
+A key can't hold a directive (`!include`, `!secret`, `!env_var`), and neither can
+an alias in it stand for one. Both raise `ValueError` too.
+
+The keys `!include_dir_named` gives are the names of the files it read. They can't
+be changed here: rename the file instead.
+
+A cursor or view you took under the old name is stale after a rename, and raises
+`KeyError`. Take a new one under the new name.
+
+### Every key in the document
+
+Indexing reaches one entry per key, and of a key written twice only the last. To
+see every key, walk the snapshot `to_tree()` gives. Its nodes have the same
+positions, and a mapping holds its entries as `(key, value)` pairs, in the order
+they are written:
+
+```python
+import yamlrocks
+
+
+def keys_of(node):
+    """Every key node below `node`, the repeated ones too."""
+    if node.kind == "sequence":
+        for item in node.value:
+            yield from keys_of(item)
+    elif node.kind == "mapping":
+        for key, value in node.value:
+            yield key
+            yield from keys_of(key)
+            yield from keys_of(value)
+
+
+doc = yamlrocks.loads(
+    b"port: 80\nserver:\n  host: a\nport: 81\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+
+for key in keys_of(doc.to_tree()):
+    print(key.value, key.range())
+# port (1, 1, 1, 5)
+# server (2, 1, 2, 7)
+# host (3, 3, 3, 7)
+# port (4, 1, 4, 5)
+```
+
+:::note[Positions are those of the loaded text]
+An edit does not move them. A value or key an edit wrote is nowhere in that text,
+and reports line 1, column 1, and offset 0. Load the output of `to_yaml()` to get
+the positions after an edit.
+:::
+
 ## Anchors and aliases
 
 Round-trip mode keeps `&anchor` definitions and `*alias` references intact, and
@@ -1341,8 +1450,7 @@ len(defaults.aliases)  # 2  (the `<<: *d` merge and `staging: *d`)
 
 The value is a list because the same name can be defined more than once: YAML
 lets a document define a name again, and with includes every file has anchors
-of its own. The list holds the definitions the node cursor can reach, across
-files and in source order, so it does not tell you which one a given alias
+of its own. The list holds the definitions across files and in source order, so it does not tell you which one a given alias
 reads. Ask the definition for its `aliases`, or the alias node for its
 `target`, for that:
 
@@ -1357,10 +1465,9 @@ redefined = yamlrocks.loads(
 [len(node.aliases) for node in redefined.anchors["x"]]  # [1, 1]
 ```
 
-`anchors` and `aliases` only see nodes the cursor can reach. An alias used as a
-key (`*x : value`) is one of them, listed under the definition it reads as, and
-so is the value under a collection used as a mapping key. The collection key
-itself is left out: its own anchor (`? &x [a]`), an alias standing for it, and
+`anchors` and `aliases` do not list every node. An alias used as a key
+(`*x : value`) is listed, under the definition it reads as, and so is the value
+under a collection used as a mapping key. The collection key itself is left out: its own anchor (`? &x [a]`), an alias standing for it, and
 whatever is inside it (`? [*x]`). So an empty `aliases` list does not prove that
 an anchor is unused; the edit guards below still see those aliases.
 
@@ -1510,9 +1617,8 @@ Renaming an anchor its aliases use is refused in one step, for the same
 reason: the aliases would be left behind on the old name. Remove or rewrite
 those aliases first (`detach()` each one in `aliases`, or delete them), then
 rename the anchor, and use `make_alias(new_name)` to point nodes at the new
-name again. An alias the cursor cannot reach (one used as a mapping key, or
-inside a collection used as one) cannot be detached this way: edit the YAML
-source and load it again.
+name again. `aliases` leaves out an alias inside a collection used as a mapping
+key (`? [*x]`): reach it through [the key](#the-key-of-an-entry).
 
 ```python
 import yamlrocks

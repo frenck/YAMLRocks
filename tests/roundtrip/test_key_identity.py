@@ -575,14 +575,15 @@ def test_a_cursor_on_a_key_an_edit_wrote_never_moves_to_another() -> None:
     """Two keys an edit wrote stay apart, though neither has a source position."""
     doc = load("&x a: first\n&y b: second\n")
     doc.anchors["x"][0].value = 1
-    doc.anchors["y"][0].value = 1
+    doc.anchors["y"][0].value = 2
     key = doc.anchors["y"][0]
-    key.value = 2
-    assert doc.to_yaml() == b"&x 1: first\n&y 2: second\n"
+    key.value = 3
+    doc.anchors["x"][0].value = 2
+    assert doc.to_yaml() == b"&x 2: first\n&y 3: second\n"
 
     with pytest.raises(KeyError, match="stale node"):
-        key.value = 3
-    assert doc.to_yaml() == b"&x 1: first\n&y 2: second\n"
+        key.value = 4
+    assert doc.to_yaml() == b"&x 2: first\n&y 3: second\n"
 
 
 def test_handles_on_a_renamed_key_do_not_reach_a_new_key_of_its_old_name() -> None:

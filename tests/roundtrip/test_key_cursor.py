@@ -246,3 +246,54 @@ def test_replacing_a_key_with_an_unused_anchor_inside() -> None:
 
     assert yamlrocks.loads(doc.to_yaml()) == {"b": 1}
     assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {"b": 1}
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "new"),
+    [
+        pytest.param("? [a]\n: 1\n? [b]\n: 2\n", (0,), "b", id="item"),
+        pytest.param("? {k: a}\n: 1\n? {k: b}\n: 2\n", ("k",), "b", id="value"),
+        pytest.param("? [[a]]\n: 1\n? [[b]]\n: 2\n", (0, 0), "b", id="nested"),
+        pytest.param("x: &x b\n? [a]\n: 1\n? [*x]\n: 2\n", (0,), "b", id="alias"),
+    ],
+)
+def test_an_edit_inside_a_key_does_not_repeat_another_key(
+    source: str, path: tuple[Any, ...], new: str
+) -> None:
+    """A collection key is another key after an edit inside it, so that is checked too."""
+    doc = yamlrocks.loads(source, option=RT)
+    keys = [key for key in doc if isinstance(key, tuple)]
+    node = doc.node[keys[0]].key
+    for step in path:
+        node = node[step]
+
+    with pytest.raises(ValueError, match="the key it is in would become one"):
+        node.value = new
+    assert doc.to_yaml() == source.encode()
+
+    node.value = "c"
+    assert len(yamlrocks.loads(doc.to_yaml())) == len(doc.keys())
+
+
+def test_a_key_inside_a_key_does_not_repeat_another_key() -> None:
+    """Renaming a key of a mapping used as a key changes that one as well."""
+    source = b"? {a: 1}\n: 1\n? {b: 1}\n: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+    first, _ = doc.keys()
+
+    with pytest.raises(ValueError, match="the key it is in would become one"):
+        doc.node[first].key["a"].key.value = "b"
+    assert doc.to_yaml() == source
+
+    doc.node[first].key["a"].key.value = "c"
+    assert doc.to_yaml() == b"? {c: 1}\n: 1\n? {b: 1}\n: 2\n"
+
+
+def test_an_alias_inside_a_key_does_not_repeat_another_key() -> None:
+    """`make_alias` inside a collection key is checked like a new value."""
+    source = b"x: &x b\n? [a]\n: 1\n? [b]\n: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="stands for already"):
+        doc.node[("a",)].key[0].make_alias("x")
+    assert doc.to_yaml() == source

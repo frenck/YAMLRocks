@@ -2378,7 +2378,13 @@ impl YAMLRocksNode {
         if target.landing.is_some() {
             refuse_too_deep_at(&guard, &self.path, &new_val)?;
         }
-        replace_node_at(&mut guard, &self.path, new_val, own, &target)?;
+        let readings = target.reading_schemas.map(|schema| Reading {
+            schema,
+            resolve_timestamps: guard.resolve_timestamps,
+        });
+        replace_inside_keys(py, &mut guard, &self.path, readings, |doc| {
+            replace_node_at(doc, &self.path, new_val, own, &target)
+        })?;
         finish_landing(&mut guard, &target);
         Ok(())
     }
@@ -2928,6 +2934,7 @@ impl YAMLRocksNode {
         let node = slot.get(document_root).ok_or_else(stale_node)?;
         let replaced = edited_nodes(node);
         let before = alias_bindings(document_root, &replaced);
+        let keys_around = keys_around(py, document_root, steps, readings)?;
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         // YAML gives an alias no properties: `!tag *x` and `&y *x` do not
@@ -2940,9 +2947,13 @@ impl YAMLRocksNode {
         let new_alias = edited_nodes(alias);
         let rebound = first_rebound_alias(document_root, &new_alias, &before);
         let resolves = alias_resolves(document_root, alias);
-        // Read before the undo below, which a failed comparison needs as well.
+        // Kept as a result until the undo below, which an error needs as well.
         let taken = match resolves {
-            true => slot.repeats_a_key(py, document_root, readings),
+            true => slot
+                .repeats_a_key(py, document_root, readings)
+                .and_then(|taken| {
+                    Ok(taken || repeats_a_key_around(py, document_root, &keys_around)?)
+                }),
             false => Ok(false),
         };
 
@@ -2978,7 +2989,7 @@ impl YAMLRocksNode {
         }
         if taken? {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot make this key the alias '*{}': the mapping has the key it \
+                "cannot make this node the alias '*{}': the mapping has the key it \
                  stands for already. Delete or rename the other entry first",
                 shown(&name)
             )));
@@ -6428,24 +6439,125 @@ fn other_pair_has_key<'a>(
 
     // Collection keys are compared as the built-in tuples they read as, which
     // runs no code of the caller's.
-    let mut cache = ObjectCache::new();
-    let mut read_key = |key: &YamlNode| {
-        node_to_python_key(
-            py,
-            key,
-            reading.schema,
-            reading.resolve_timestamps,
-            anchors,
-            &mut cache,
-        )
-    };
-    let wanted = read_key(new_key)?;
+    let wanted = read_key(py, new_key, reading, anchors)?;
     for key in others.filter(|key| key_is_collection(key, anchors)) {
-        if read_key(key)?.bind(py).eq(&wanted)? {
+        if read_key(py, key, reading, anchors)?.bind(py).eq(&wanted)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// A mapping key that holds a node about to be edited, and what it reads as
+/// before that.
+struct KeyAround<'s> {
+    /// The path to the key.
+    steps: &'s [PathSeg],
+    /// What it reads as under each reading it is compared by.
+    read: Vec<(Reading, Py<PyAny>)>,
+}
+
+/// The mapping keys around the node at `steps` below `root`: a collection used
+/// as a key holds nodes, and an edit of one of those makes it another key.
+/// Nearly always empty.
+fn keys_around<'s>(
+    py: Python<'_>,
+    root: &YamlNode,
+    steps: &'s [PathSeg],
+    readings: [Reading; 2],
+) -> PyResult<Vec<KeyAround<'s>>> {
+    let mut keys = Vec::new();
+    for (depth, step) in steps.iter().enumerate() {
+        if !matches!(step, PathSeg::KeyNode(_)) || depth + 1 == steps.len() {
+            continue;
+        }
+
+        let steps = &steps[..=depth];
+        let key = descend(root, steps).ok_or_else(stale_node)?;
+        let anchors = build_anchor_map(std::slice::from_ref(root));
+        let read = readings
+            .into_iter()
+            .map(|reading| Ok((reading, read_key(py, key, reading, &anchors)?)))
+            .collect::<PyResult<_>>()?;
+        keys.push(KeyAround { steps, read });
+    }
+    Ok(keys)
+}
+
+/// Whether an edit made one of `keys`, taken before it, the key of another
+/// entry of its mapping.
+fn repeats_a_key_around(py: Python<'_>, root: &YamlNode, keys: &[KeyAround<'_>]) -> PyResult<bool> {
+    for KeyAround { steps, read } in keys {
+        let Some((PathSeg::KeyNode(step), mapping)) = steps.split_last() else {
+            continue;
+        };
+        let Some(YamlNodeKind::Mapping(pairs)) = descend(root, mapping).map(|node| &node.kind)
+        else {
+            return Err(stale_node());
+        };
+        let position = step.position(pairs).ok_or_else(stale_node)?;
+        let key = &pairs[position].0;
+
+        let anchors = build_anchor_map(std::slice::from_ref(root));
+        for (reading, before) in read {
+            let is_unchanged = read_key(py, key, *reading, &anchors)?.bind(py).eq(before)?;
+            if !is_unchanged && other_pair_has_key(py, key, pairs, position, *reading, &anchors)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The mapping key `key` as `to_dict()` reads it, for a comparison.
+fn read_key(
+    py: Python<'_>,
+    key: &YamlNode,
+    reading: Reading,
+    anchors: &AnchorMap<'_>,
+) -> PyResult<Py<PyAny>> {
+    node_to_python_key(
+        py,
+        key,
+        reading.schema,
+        reading.resolve_timestamps,
+        anchors,
+        &mut ObjectCache::new(),
+    )
+}
+
+/// Run `replace`, which replaces the node at `path` of `doc`. When that makes a
+/// mapping key around the node one the mapping has already, it is undone and
+/// refused.
+fn replace_inside_keys(
+    py: Python<'_>,
+    doc: &mut YAMLRocksDocument,
+    path: &[PathSeg],
+    readings: [Reading; 2],
+    replace: impl FnOnce(&mut YAMLRocksDocument) -> PyResult<()>,
+) -> PyResult<()> {
+    let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
+    let root = &split.document[0];
+    let keys = keys_around(py, root, split.inner, readings)?;
+    if keys.is_empty() {
+        return replace(doc);
+    }
+
+    let slot = PinnedSlot::of(root, split.inner).ok_or_else(stale_node)?;
+    let old = slot.get(root).ok_or_else(stale_node)?.clone();
+    replace(doc)?;
+
+    let (root, _) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
+    let repeated = repeats_a_key_around(py, root, &keys);
+    if matches!(repeated, Ok(false)) {
+        return Ok(());
+    }
+    *slot.get_mut(root).ok_or_else(stale_node)? = old;
+    repeated?;
+    Err(pyo3::exceptions::PyValueError::new_err(
+        "cannot change this node: the key it is in would become one the mapping has \
+         already. Delete or rename the other entry first",
+    ))
 }
 
 /// The error for renaming a key to `key`, which another entry of the mapping

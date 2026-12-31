@@ -691,10 +691,10 @@ def test_top_level_tagged_mapping_reemitted():
 
 
 def test_block_collection_tag_and_anchor_reemitted():
-    """A block mapping carrying both a tag and an anchor re-emits both."""
+    """A block mapping carrying both a tag and an anchor re-emits both, in their order."""
     doc = yamlrocks.loads(b"data: &a !mytag\n  x: 1\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert reemit.emit_from_tree(doc) == b"data: !mytag &a\n  x: 1\nz: 9\n"
+    assert reemit.emit_from_tree(doc) == b"data: &a !mytag\n  x: 1\nz: 9\n"
 
 
 def test_assign_none_emits_empty_value():

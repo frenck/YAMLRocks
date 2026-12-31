@@ -1743,19 +1743,21 @@ fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
 
 /// Capture the padding between a block sequence `-` and an inline item sharing
 /// its line (`-    item`), mirroring the mapping `:` rule. Skipped for a block
-/// item, or one carrying an anchor or tag (emitted between the dash and the
-/// item), where `node.span.column` would overcount the gap.
-fn mark_dash_pad(node: &mut YamlNode, dash_span: Span) {
+/// item. An anchor or tag of the item stands behind that padding
+/// (`-  !t item`), also when nothing or a block item follows it (`-  &a`).
+fn mark_dash_pad(node: &mut YamlNode, dash_span: Span, input: &str) {
+    let behind_dash = input.get(dash_span.offset + 1..).unwrap_or_default();
+    let blanks = blanks_at_start(behind_dash);
+
     let inline = matches!(node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Alias(_))
         || node.style == NodeStyle::Flow;
-    if inline
-        && node.span.line == dash_span.line
-        && node.span.column > dash_span.column
-        && node.anchor().is_none()
-        && node.tag().is_none()
-    {
-        let pad = node.span.column - dash_span.column - 1;
-        node.value_pad = u16::try_from(pad).unwrap_or(0);
+    let is_inline_item =
+        inline && node.span.line == dash_span.line && node.span.column > dash_span.column;
+    let has_properties = node.anchor().is_some() || node.tag().is_some();
+    let properties_behind_dash = has_properties && behind_dash[blanks..].starts_with(['&', '!']);
+
+    if is_inline_item || properties_behind_dash {
+        node.value_pad = u16::try_from(blanks).unwrap_or(0);
     }
 }
 
@@ -1763,10 +1765,40 @@ fn mark_dash_pad(node: &mut YamlNode, dash_span: Span) {
 /// line, read from the source between the key's end, `key_end`, and the
 /// value's start, `value_start` (both byte offsets into `input`). `None`
 /// when that text holds no `:` to measure from, or more spaces than are kept.
+///
+/// An anchor or tag of the value stands in that text too (`key:  !t value`):
+/// the padding is what is in front of it.
 fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u16> {
     let between = input.get(key_end..value_start)?;
     let colon = between.find(':')?;
-    u16::try_from(between.len() - colon - 1).ok()
+    u16::try_from(blanks_at_start(&between[colon + 1..])).ok()
+}
+
+/// The spaces between a mapping key's `:` and the anchor or tag of a value
+/// that starts on a line below (`key:  &a`, with a block collection or nothing
+/// under it). `None` when the value has neither on the key's line.
+fn pad_before_properties(input: &str, key_end: usize, value: &YamlNode) -> Option<u16> {
+    if value.anchor().is_none() && value.tag().is_none() {
+        return None;
+    }
+
+    let behind_key = input.get(key_end..)?;
+    let key_line = &behind_key[..behind_key.find(['\n', '\r']).unwrap_or(behind_key.len())];
+    // Right behind the key: a `:` further on is in a comment (`? key # a: b`).
+    let behind_colon = key_line.trim_start_matches([' ', '\t']).strip_prefix(':')?;
+    let blanks = blanks_at_start(behind_colon);
+
+    if behind_colon[blanks..].starts_with(['&', '!']) {
+        u16::try_from(blanks).ok()
+    } else {
+        None
+    }
+}
+
+/// The number of spaces and tabs `text` starts with.
+fn blanks_at_start(text: &str) -> usize {
+    text.find(|character| character != ' ' && character != '\t')
+        .unwrap_or(text.len())
 }
 
 /// Record the spaces and tabs a key of a block mapping has between it and its
@@ -2201,6 +2233,58 @@ fn open_their_line(properties_start: usize, input: &str) -> bool {
     before.is_empty() || before.ends_with(['\n', '\r'])
 }
 
+/// The anchor and tag at `properties` in `input` as written, with the blanks
+/// up to a value on their line, when the emitter would write them another
+/// way: tag first, a space apart, and a space from the value.
+///
+/// Blanks that run up to the end of the line or a comment are not part of it:
+/// those are kept with the line (see [`blanks_behind_properties`]) and the
+/// comment.
+fn properties_text<'input>(
+    input: &'input str,
+    properties: std::ops::Range<usize>,
+    tag: Option<&str>,
+    anchor: Option<&str>,
+) -> Option<&'input str> {
+    let written = input.get(properties.clone())?;
+    // Ones on two lines have no such layout: the emitter writes them on one.
+    if written.contains(['\n', '\r']) {
+        return None;
+    }
+
+    // One token each, so the emitter can tell which is which.
+    let tokens = written
+        .split([' ', '\t'])
+        .filter(|token| !token.is_empty())
+        .count();
+    if tokens != usize::from(tag.is_some()) + usize::from(anchor.is_some()) {
+        return None;
+    }
+
+    let behind = input.get(properties.end..)?;
+    let blanks_end = behind
+        .find(|character| character != ' ' && character != '\t')
+        .unwrap_or(behind.len());
+    let (blanks, rest) = behind.split_at(blanks_end);
+    let value_follows = !rest.is_empty() && !rest.starts_with(['\n', '\r', '#']);
+    let blanks = if value_follows { blanks } else { "" };
+
+    // What the emitter writes itself: `!t &a`, a space, the value.
+    let as_emitted = match (tag, anchor) {
+        (Some(tag), Some(anchor)) => {
+            written.len() == tag.len() + anchor.len() + 2
+                && written.starts_with(tag)
+                && written[tag.len()..].starts_with(" &")
+        }
+        _ => true,
+    };
+    if as_emitted && matches!(blanks, "" | " ") {
+        return None;
+    }
+
+    input.get(properties.start..properties.end + blanks.len())
+}
+
 /// The blanks that end the line the properties at `properties_start` open.
 /// Empty where anything but properties is on that line.
 fn blanks_behind_properties(properties_start: usize, input: &str) -> &str {
@@ -2400,18 +2484,19 @@ fn visit_for_comments_inner(
                 // line (`example:      true`). Measured from the colon itself,
                 // not from the key's end: `key : value` has a space in front of
                 // its colon, which is recorded with the key, and counting it
-                // after the colon would move it there. Restricted to a scalar key
-                // whose value carries no anchor or tag (those are emitted between
-                // the colon and the value, overcounting the gap).
+                // after the colon would move it there. Restricted to a scalar
+                // key.
                 let scalar_key = matches!(&key.kind, YamlNodeKind::Scalar(..));
-                if scalar_key
-                    && key.end_line == val.span.line
-                    && val.anchor().is_none()
-                    && val.tag().is_none()
-                {
+                if scalar_key && key.end_line == val.span.line {
                     if let Some(pad) =
                         pad_after_colon(context.input, key.end_offset, val.span.offset)
                     {
+                        val.value_pad = pad;
+                    }
+                } else if scalar_key && style == NodeStyle::Block {
+                    // The anchor or tag of a value on the lines below stands
+                    // behind that padding as well (`key:  &a`).
+                    if let Some(pad) = pad_before_properties(context.input, key.end_offset, val) {
                         val.value_pad = pad;
                     }
                 }
@@ -3592,10 +3677,22 @@ impl<'input> Composer<'input> {
         let (anchor, tag) = match properties {
             Some(properties) => {
                 let Properties {
-                    anchor, tag, span, ..
+                    anchor,
+                    tag,
+                    span,
+                    end: properties_end,
                 } = *properties;
                 if tag.is_some() {
                     node.set_tagged_at(span);
+                }
+                let written = properties_text(
+                    self.state.input,
+                    span.offset..properties_end.offset,
+                    tag.as_deref(),
+                    anchor.as_deref(),
+                );
+                if let Some(written) = written {
+                    node.set_properties_text(fallible::copy_text(written)?.into_boxed_str());
                 }
                 let on_own_line = open_their_line(span.offset, self.state.input);
                 node.set_properties_below_introducer(on_own_line);
@@ -3742,7 +3839,7 @@ impl<'input> Composer<'input> {
 
             if let Some(dash) = dash {
                 record_place_after_dash(&mut node, dash, self.state.input);
-                mark_dash_pad(&mut node, dash);
+                mark_dash_pad(&mut node, dash, self.state.input);
                 self.state.record_detached_dash(&node, dash);
             }
 
@@ -6032,9 +6129,9 @@ emits "k:\n-\n- x\nq:\n""#,
                 r#"
 map 0:0@0..2:5@17 Block | start false directives [] bom false None
   "a" Plain 0:0@0..0:1@1
-  null 0:5@5..0:5@5 &x
+  null 0:5@5..0:5@5 &x Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
   "b" Plain 1:0@6..1:1@7
-  null 1:5@11..1:5@11 "!t"
+  null 1:5@11..1:5@11 "!t" Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
   "c" Plain 2:0@12..2:1@13
   *x 2:3@15..2:5@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
 emits "a: &x\nb: !t\nc: *x\n""#,

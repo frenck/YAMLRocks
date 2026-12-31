@@ -7134,6 +7134,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // An item an edit added has no text to write over, and its replacement
     // is as new as it was.
     let added = target.is_added();
+    // Read here: taking its comments below marks the target as unedited.
+    let was_modified = target.modified;
     let replaced = target.replaced_text();
     // The new value starts on the line the old one did, its anchor and tag
     // stay on the line they were written, as they stay with the position. Ones
@@ -7193,6 +7195,27 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // this file keeps naming the value there. Its tag is the content's, from
     // the file it was read from, and does not carry over to a value written
     // here.
+    //
+    // The ones it takes over stay laid out as they were written: in that
+    // order, that far apart. The blanks behind those of a value left out are
+    // not ones in front of a value (`[ &a  ]`).
+    if target.source().is_none() {
+        if let Some(written) = target.properties_text() {
+            // A null an edit put there has no text either: what tells is the
+            // text it stands in the place of.
+            let has_no_text = match &replaced {
+                Some(loaded) => loaded.range.is_empty(),
+                None => !was_modified && target.end_offset <= target.span.offset,
+            };
+            let is_left_out = matches!(target.kind, YamlNodeKind::Null) && has_no_text;
+            let written = if is_left_out {
+                written.trim_end_matches([' ', '\t'])
+            } else {
+                written
+            };
+            new_val.set_properties_text(written.into());
+        }
+    }
     new_val.set_anchor(target.take_anchor());
     if target.source().is_none() && new_val.tag().is_none() && !is_copy {
         new_val.set_tag(target.take_tag());

@@ -1612,6 +1612,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   padding (`example:    true`)
 - The spaces and tabs between a key and its colon (`name    : value`), as in a
   file that lines its colons up
+- The order of an anchor and a tag (`&a !t`) and the spaces around them
+  (`key:  !t  value`)
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
 - The escapes of a double-quoted text (`"\u00C4"`, `"\x41"`), as they are
   written

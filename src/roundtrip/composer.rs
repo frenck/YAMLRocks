@@ -1744,13 +1744,20 @@ fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
 /// Capture the padding between a block sequence `-` and an inline item sharing
 /// its line (`-    item`), mirroring the mapping `:` rule. Skipped for a block
 /// item. An anchor or tag of the item stands behind that padding
-/// (`-  !t item`).
+/// (`-  !t item`), also when nothing or a block item follows it (`-  &a`).
 fn mark_dash_pad(node: &mut YamlNode, dash_span: Span, input: &str) {
+    let behind_dash = input.get(dash_span.offset + 1..).unwrap_or_default();
+    let blanks = blanks_at_start(behind_dash);
+
     let inline = matches!(node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Alias(_))
         || node.style == NodeStyle::Flow;
-    if inline && node.span.line == dash_span.line && node.span.column > dash_span.column {
-        let behind_dash = input.get(dash_span.offset + 1..).unwrap_or_default();
-        node.value_pad = u16::try_from(blanks_at_start(behind_dash)).unwrap_or(0);
+    let is_inline_item =
+        inline && node.span.line == dash_span.line && node.span.column > dash_span.column;
+    let has_properties = node.anchor().is_some() || node.tag().is_some();
+    let properties_behind_dash = has_properties && behind_dash[blanks..].starts_with(['&', '!']);
+
+    if is_inline_item || properties_behind_dash {
+        node.value_pad = u16::try_from(blanks).unwrap_or(0);
     }
 }
 
@@ -1765,6 +1772,26 @@ fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u1
     let between = input.get(key_end..value_start)?;
     let colon = between.find(':')?;
     u16::try_from(blanks_at_start(&between[colon + 1..])).ok()
+}
+
+/// The spaces between a mapping key's `:` and the anchor or tag of a value
+/// that starts on a line below (`key:  &a`, with a block collection or nothing
+/// under it). `None` when the value has neither on the key's line.
+fn pad_before_properties(input: &str, key_end: usize, value: &YamlNode) -> Option<u16> {
+    if value.anchor().is_none() && value.tag().is_none() {
+        return None;
+    }
+
+    let behind_key = input.get(key_end..)?;
+    let key_line = &behind_key[..behind_key.find(['\n', '\r']).unwrap_or(behind_key.len())];
+    let behind_colon = &key_line[key_line.find(':')? + 1..];
+    let blanks = blanks_at_start(behind_colon);
+
+    if behind_colon[blanks..].starts_with(['&', '!']) {
+        u16::try_from(blanks).ok()
+    } else {
+        None
+    }
 }
 
 /// The number of spaces and tabs `text` starts with.
@@ -2219,6 +2246,11 @@ fn properties_text<'input>(
     anchor: Option<&str>,
 ) -> Option<&'input str> {
     let written = input.get(properties.clone())?;
+    // Ones on two lines have no such layout: the emitter writes them on one.
+    if written.contains(['\n', '\r']) {
+        return None;
+    }
+
     // One token each, so the emitter can tell which is which.
     let tokens = written
         .split([' ', '\t'])
@@ -2458,6 +2490,12 @@ fn visit_for_comments_inner(
                     if let Some(pad) =
                         pad_after_colon(context.input, key.end_offset, val.span.offset)
                     {
+                        val.value_pad = pad;
+                    }
+                } else if scalar_key && style == NodeStyle::Block {
+                    // The anchor or tag of a value on the lines below stands
+                    // behind that padding as well (`key:  &a`).
+                    if let Some(pad) = pad_before_properties(context.input, key.end_offset, val) {
                         val.value_pad = pad;
                     }
                 }

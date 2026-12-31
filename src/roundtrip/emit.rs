@@ -3491,11 +3491,14 @@ impl RoundTripEmitter {
     }
 
     /// Emit a node's tag/anchor inline before a block body that follows on the
-    /// next line, e.g. the `&a` in `base: &a`. Adds a leading space and no
-    /// trailing space so a newline can follow cleanly.
+    /// next line, e.g. the `&a` in `base: &a`. Adds the blanks its source has
+    /// in front of them, or a space, and no trailing space so a newline can
+    /// follow cleanly.
     fn emit_anchor_tag_compact(&mut self, node: &YamlNode) {
         if node.anchor().is_some() || node.tag().is_some() {
-            self.buf.push(b' ');
+            for _ in 0..node.value_pad.max(1) {
+                self.buf.push(b' ');
+            }
             self.emit_properties(node);
         }
     }

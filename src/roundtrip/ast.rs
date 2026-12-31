@@ -110,7 +110,7 @@ struct NodeExtras {
     tag: Option<NodeTag>,
     /// See [`YamlNode::tagged_start`].
     tagged_at: Option<Span>,
-    /// See [`YamlNode::properties_as_written`].
+    /// See [`YamlNode::properties_text`].
     properties_text: Option<Box<str>>,
     /// Comments on their own line(s) before this node.
     head_comments: Vec<HeadComment>,
@@ -588,7 +588,7 @@ impl YamlNode {
 
     /// Record the anchor and tag of this node the way its source writes them,
     /// with the blanks between them and up to a value on their line. See
-    /// [`properties_as_written`](Self::properties_as_written).
+    /// [`properties_text`](Self::properties_text).
     pub fn set_properties_text(&mut self, text: Box<str>) {
         self.extras_mut().properties_text = Some(text);
     }

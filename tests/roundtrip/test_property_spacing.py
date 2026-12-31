@@ -36,6 +36,10 @@ RT = yamlrocks.OPT_ROUND_TRIP
         pytest.param(b"key: &a  !t\n  - 1\n", id="above-a-list"),
         pytest.param(b"key: &a !t # note\n  inner: 1\n", id="in-front-of-a-comment"),
         pytest.param(b"&a  !t\nkey: 1\n", id="on-a-line-above-the-root"),
+        pytest.param(b"key:   &a !t\nother: 1\n", id="padded-without-a-value"),
+        pytest.param(b"key:   &a\n  inner: 1\n", id="padded-above-a-mapping"),
+        pytest.param(b"-   &a !t\n-  !t # note\n", id="padded-empty-items"),
+        pytest.param(b"-   &a\n  inner: 1\n", id="padded-above-an-item"),
         pytest.param(b"!t  value\n", id="root-scalar"),
     ],
 )
@@ -79,6 +83,11 @@ def test_a_rebuild_keeps_properties_as_written(source: bytes) -> None:
             b"key:  &a  value\nother: 1\n",
             id="the-tag-removed",
         ),
+        pytest.param(
+            lambda doc: doc.__setitem__("key", "changed"),
+            b"key:  &a  !t  changed\nother: 1\n",
+            id="the-value-replaced",
+        ),
     ],
 )
 def test_an_edit_and_the_properties(
@@ -112,3 +121,12 @@ def test_an_added_property_is_written_the_usual_way() -> None:
     output = reemit.emit_from_tree(doc)
     assert output == b"key: !t &a value\n"
     assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_properties_on_two_lines_are_written_once() -> None:
+    """A tag and an anchor on two lines are not written back with the tag twice."""
+    doc = yamlrocks.loads(b"!t \n&a value\n", option=RT)
+
+    doc.node.anchor = None
+
+    assert reemit.emit_from_tree(doc) == b"!t value\n"

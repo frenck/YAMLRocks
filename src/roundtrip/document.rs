@@ -7193,6 +7193,22 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // this file keeps naming the value there. Its tag is the content's, from
     // the file it was read from, and does not carry over to a value written
     // here.
+    //
+    // The ones it takes over stay laid out as they were written: in that
+    // order, that far apart. The blanks behind those of a value left out are
+    // not ones in front of a value (`[ &a  ]`).
+    if target.source().is_none() {
+        if let Some(written) = target.properties_text() {
+            let is_left_out = matches!(target.kind, YamlNodeKind::Null)
+                && target.end_offset <= target.span.offset;
+            let written = if is_left_out {
+                written.trim_end_matches([' ', '\t'])
+            } else {
+                written
+            };
+            new_val.set_properties_text(written.into());
+        }
+    }
     new_val.set_anchor(target.take_anchor());
     if target.source().is_none() && new_val.tag().is_none() && !is_copy {
         new_val.set_tag(target.take_tag());

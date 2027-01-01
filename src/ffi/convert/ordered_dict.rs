@@ -83,10 +83,17 @@ fn read_in_order<'py>(
 }
 
 /// Whether `error` is the one the iterator itself raises for a changed
-/// `OrderedDict`. What the `__hash__` of a key raises has a traceback, and is
-/// the caller's to see.
+/// `OrderedDict`: "OrderedDict mutated during iteration", or "changed size".
+///
+/// What the `__hash__` of a key raises is the caller's to see. Python code adds a
+/// traceback to it, and a `__hash__` written in C has a text of its own.
 fn is_from_iterator(py: Python<'_>, error: &PyErr) -> bool {
-    error.is_instance_of::<PyRuntimeError>(py) && error.traceback(py).is_none()
+    error.is_instance_of::<PyRuntimeError>(py)
+        && error.traceback(py).is_none()
+        && error
+            .value(py)
+            .str()
+            .is_ok_and(|text| text.to_string_lossy().starts_with("OrderedDict "))
 }
 
 /// Add the keys of `dict` to `keys`, in the order the iterator of `ordered_dict`

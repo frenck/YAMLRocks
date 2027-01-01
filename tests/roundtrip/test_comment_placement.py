@@ -2163,9 +2163,79 @@ def test_a_copy_brings_every_comment_once(
     assert _comments_in(in_place) == sorted(_comments_in(source) + copied)
 
 
-@pytest.mark.parametrize("comment", [None, "other"], ids=["taken-off", "replaced"])
+@pytest.mark.parametrize(
+    ("source", "deleted", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\nz: 1\n",
+            [0],
+            b"k: [ # c1\n  2\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    2\n  ]\nz: 1\n",
+            id="list",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  # c2\n  1, 2, 3]\nz: 1\n",
+            [0, 0],
+            b"k: [ # c1\n  # c2\n  3]\nz: 1\n",
+            b"k: [\n    # c1\n    # c2\n    3\n  ]\nz: 1\n",
+            id="list-twice",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  # c2\n  2\n  ]\nz: 1\n",
+            [0],
+            b"k: [ # c1\n  # c2\n  2\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    # c2\n    2\n  ]\nz: 1\n",
+            id="above-the-comments-of-the-next-item",
+        ),
+        pytest.param(
+            b"k: { # c1\n  a: 1,\n  b: 2\n  }\nz: 1\n",
+            ["a"],
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"k: {\n  # c1\n  a: 1, b: 2}\nz: 1\n",
+            ["a"],
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            id="mapping-on-one-line",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_collection_stay_with_it(
+    source: bytes, deleted: list[Any], in_place: bytes, rebuilt: bytes
+) -> None:
+    """Deleting the first entry leaves the comments above it to the next one."""
+
+    def edit(doc: Any) -> None:
+        for key in deleted:
+            del doc["k"][key]
+
+    assert _edit_both_ways(source, edit) == (in_place, rebuilt)
+
+
+def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:
+    """After the first item is deleted, the comments above it read from the next."""
+    doc = yamlrocks.loads(b"k: [ # open\n  1,\n  # own\n  2\n  ]\n", option=RT)
+
+    del doc["k"][0]
+
+    assert doc.node["k"][0].comment_before == "open\nown"
+
+
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        pytest.param(None, b"k: [\n    # c3\n    2\n  ]\nz: 1\n", id="taken-off"),
+        # The comment an edit set in their place opens the list now, and stays.
+        pytest.param(
+            "other", b"k: [\n    # other\n    # c3\n    2\n  ]\nz: 1\n", id="replaced"
+        ),
+    ],
+)
 def test_a_comment_taken_off_a_flow_item_does_not_come_back(
-    comment: str | None,
+    comment: str | None, expected: bytes
 ) -> None:
     """Deleting the first item leaves no comment an edit had taken off it."""
 
@@ -2176,4 +2246,4 @@ def test_a_comment_taken_off_a_flow_item_does_not_come_back(
     source = b"k: [ # c1\n  # c2\n  1,\n  # c3\n  2\n  ]\nz: 1\n"
     in_place, rebuilt = _edit_both_ways(source, edit)
 
-    assert in_place == rebuilt == b"k: [\n    # c3\n    2\n  ]\nz: 1\n"
+    assert in_place == rebuilt == expected

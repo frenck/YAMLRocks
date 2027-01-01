@@ -1895,6 +1895,7 @@ impl YamlNode {
     ) {
         if self.style == NodeStyle::Flow {
             self.hand_over_flow_blanks(&mut removed);
+            self.hand_over_opening_comments(&mut removed);
         }
 
         // An entry an edit added was never in the source: without it, the
@@ -2023,6 +2024,41 @@ impl YamlNode {
             }
             gone.swap_blanks_behind_indicator(next);
         }
+    }
+
+    /// Leave the comment lines above the first entry of this flow collection
+    /// to the entry that takes its place, when it is among the entries
+    /// `removed`. They open the collection (`[ # note`), and stay with it.
+    ///
+    /// The first entry loaded with the collection gets them, as its lines are
+    /// the ones right below them in the source. Without any entry left they
+    /// go with the removed one.
+    fn hand_over_opening_comments(&mut self, removed: &mut [RemovedEntry]) {
+        let Some(gone) = removed
+            .iter_mut()
+            .find(|gone| gone.position == 0 && gone.was_loaded())
+        else {
+            return;
+        };
+
+        let count = self.flow_entry_count();
+        let first_loaded = (0..count).find(|&index| {
+            self.flow_entry_start(index)
+                .is_some_and(|entry| !entry.is_added())
+        });
+        let heir = first_loaded.or((count > 0).then_some(0));
+        let Some(heir) = heir.and_then(|index| self.flow_entry_start_mut(index)) else {
+            return;
+        };
+
+        let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
+        let mut opening = gone.take_head_comments();
+        if opening.is_empty() {
+            return;
+        }
+
+        opening.append(heir.head_comments_mut());
+        heir.set_head_comments(opening);
     }
 
     /// The number of entries of this collection: pairs or items.

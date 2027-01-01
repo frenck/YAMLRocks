@@ -151,6 +151,45 @@ def test_an_error_while_a_key_hashes_is_raised():
         yamlrocks.dumps(mapping)
 
 
+def test_an_error_a_key_raises_once_is_raised():
+    """A single RuntimeError of a `__hash__` is not taken for a change by another thread."""
+
+    class Key(str):
+        errors = []  # noqa: RUF012
+
+        def __hash__(self):
+            if Key.errors:
+                raise Key.errors.pop()
+            return str.__hash__(self)
+
+    mapping = OrderedDict({Key("a"): 1})
+    Key.errors.append(RuntimeError("just this once"))
+
+    with pytest.raises(RuntimeError, match="just this once"):
+        yamlrocks.dumps(mapping)
+
+
+def test_a_key_that_changes_values_while_it_hashes_mixes_no_states():
+    """The values are those of one moment, also when a `__hash__` changes them."""
+
+    class Key(str):
+        mapping = None
+
+        def __hash__(self):
+            if Key.mapping is not None:
+                mapping, Key.mapping = Key.mapping, None
+                mapping["a"] = 10
+                mapping["b"] = 20
+            return str.__hash__(self)
+
+    mapping = OrderedDict([("a", 1), (Key("b"), 2), ("c", 3)])
+    mapping.move_to_end("c", last=False)
+    Key.mapping = mapping
+
+    assert yamlrocks.dumps(mapping) == b"c: 3\na: 1\nb: 2\n"
+    assert dict(mapping) == {"a": 10, "b": 20, "c": 3}
+
+
 def test_a_callback_that_empties_the_mapping_changes_nothing():
     """The entries are taken before any is converted, so a callback cannot pull them away."""
     mapping = moved()

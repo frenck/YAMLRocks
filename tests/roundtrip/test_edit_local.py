@@ -2589,6 +2589,12 @@ def test_an_edit_next_to_comments_that_stay_is_local(
             b"k: [ # c1\n  2]\n",
             id="items-that-share-a-line",
         ),
+        pytest.param(
+            b"k: [ # c1\n  1, 2, 3 # gone\n  ]\n",
+            lambda doc: (doc["k"].pop(2), doc["k"].pop(0)),
+            b"k: [ # c1\n  2\n  ]\n",
+            id="with-the-last-item-and-its-comment-gone",
+        ),
     ],
 )
 def test_the_comments_that_open_a_flow_list_stay(

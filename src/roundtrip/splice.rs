@@ -706,16 +706,25 @@ impl Splicer<'_> {
                     // With the separator behind it, up to the next item, when
                     // an item that stays comes after it. The last ones go with
                     // the separator in front of them instead.
+                    // The comment behind the last item of the list is its
+                    // own, and goes with it.
                     None => match kept_after[position] {
                         Some(_) => item.start..items.get(index + 1)?.start,
-                        None => items[index.checked_sub(1)?].end..item.end,
+                        None => {
+                            let is_last = index + 1 == items.len();
+                            let end = match is_last {
+                                true => self.end_with_comment_behind(item, inner.end)?,
+                                false => item.end,
+                            };
+                            items[index.checked_sub(1)?].end..end
+                        }
                     },
                 };
-                // An item on a line with others can have comments around it that
-                // are not in that cut, but go with it.
-                if layout.indentation.is_none() {
-                    let goes_last = kept_after[position].is_none();
-                    self.leaves_no_comments_of_item(&items, index, goes_last, inner.end)?;
+                // An item on a line with others, with one that stays behind
+                // it, can have comment lines above it that are not in that
+                // cut, but go with it.
+                if layout.indentation.is_none() && kept_after[position].is_some() {
+                    self.leaves_no_comment_lines_of_item(&items, index)?;
                 }
                 // The comments above the first item stay, unless an edit took
                 // them off it.
@@ -973,33 +982,35 @@ impl Splicer<'_> {
         (skip_flow_blanks(source, at) == inner.end).then_some(items)
     }
 
-    /// Whether no comment that goes with the deleted item at `index` of `items`
-    /// stays behind, for a list with items that share a line. Where an item
-    /// that stays follows, the one behind it is cut out with it, but those on
-    /// the lines above it are not. Where none does (`goes_last`) it is the
-    /// other way around: one behind the last item, in front of the
-    /// `closing_bracket`, is not cut out.
-    fn leaves_no_comments_of_item(
-        &self,
-        items: &[FlowItem],
-        index: usize,
-        goes_last: bool,
-        closing_bracket: usize,
-    ) -> Option<()> {
-        let source = self.source;
-        let item = &items[index];
-
-        let left_behind = if goes_last {
-            // The cut of a later item that goes too starts behind this one.
-            let is_last = index + 1 == items.len();
-            is_last.then(|| first_line(&source[item.end..closing_bracket]))
-        } else {
-            // Nothing when the item before it is on the same line.
-            let before = index.checked_sub(1).map(|before| &items[before]);
-            before.and_then(|before| source.get(self.flow_line_end(before)..item.start))
+    /// Whether no comment line that goes with the deleted item at `index` of
+    /// `items` stays behind, for a list with items that share a line and an
+    /// item that stays behind this one. The comment behind it is cut out with
+    /// it, but those on the lines above it are not.
+    fn leaves_no_comment_lines_of_item(&self, items: &[FlowItem], index: usize) -> Option<()> {
+        let Some(before) = index.checked_sub(1).map(|before| &items[before]) else {
+            return Some(());
         };
-        let leaves_comment = left_behind.is_some_and(|text| text.contains('#'));
-        (!leaves_comment).then_some(())
+
+        // Only the gap between the two is looked at: a list on one long line
+        // has none of these, and is not read to its end for every item.
+        let tail = before.comma.map_or(before.end, |comma| comma + 1);
+        let gap = self.source.get(tail..items[index].start)?;
+        let above = &gap[first_line(gap).len()..];
+
+        (!above.contains('#')).then_some(())
+    }
+
+    /// Where the cut of `item`, the last item of a flow sequence with items
+    /// that share a line, ends: behind the comment on its line, in front of
+    /// the `closing_bracket`, or behind the item without one. `None` with a
+    /// comma between the two, which stays while the comment goes.
+    fn end_with_comment_behind(&self, item: &FlowItem, closing_bracket: usize) -> Option<usize> {
+        let behind = first_line(&self.source[item.end..closing_bracket]);
+        if !behind.contains('#') {
+            return Some(item.end);
+        }
+
+        item.comma.is_none().then_some(item.end + behind.len())
     }
 
     /// Where the lines of `item`, an item of a flow sequence on lines of its
@@ -4155,8 +4166,14 @@ fn has_comments_in_front(source: &str, start: usize, head: &[HeadComment]) -> bo
         line.split_whitespace()
             .all(|token| token.starts_with(['&', '!']))
     };
+    // Without any, the line is not read: a long one would be, for every
+    // value an edit replaces on it.
+    if head.is_empty() {
+        return true;
+    }
+
     let mut line_start = line_start_of(source, start);
-    if !head.is_empty() && !holds_only_properties(&source[line_start..start]) {
+    if !holds_only_properties(&source[line_start..start]) {
         return false;
     }
 

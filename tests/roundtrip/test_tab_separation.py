@@ -371,3 +371,17 @@ def test_a_copy_of_an_include_behind_a_tab_has_a_space_in_front_of_its_comment(
 
     expected = b"a: !include part.yaml\t# c\nz: 1\nt: !include part.yaml # c\n"
     assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_copy_of_a_mapping_with_an_include_behind_a_tab(tmp_path: Any) -> None:
+    """An include directive inside a copied mapping has spaces in front of its comment."""
+    (tmp_path / "part.yaml").write_bytes(b"x: 1\n")
+    main = tmp_path / "main.yaml"
+    source = b"src:\n  k: !include part.yaml\t# c\nz: 1\n"
+    main.write_bytes(source)
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+
+    doc["t"] = doc.node["src"]
+
+    expected = source + b"t:\n  k: !include part.yaml # c\n"
+    assert reemit.emit_both_ways(doc) == expected

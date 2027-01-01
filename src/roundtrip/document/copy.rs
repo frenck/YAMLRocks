@@ -1174,8 +1174,11 @@ impl Copier<'_, '_, '_> {
         let mut copy = node.clone().with_fresh_serial();
         copy.set_anchor(None);
         copy.set_source_place(None);
-        // A copy has spaces in front of its comment, as any other has.
-        copy.set_blanks_before_inline(Box::default());
+        // A copy has spaces in front of its comment, as any other has. That
+        // comment is the one of its place, not one inside the included file.
+        change_place_comments(&mut copy, |comments| {
+            comments.blanks_before_inline = Box::default();
+        });
         copy.set_document_text(None);
         copy.set_directives(Box::default());
         copy.set_empty_documents(None);

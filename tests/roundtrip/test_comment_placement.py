@@ -2253,8 +2253,11 @@ def test_the_comments_that_open_a_flow_list_go_to_an_added_item(
         b"k: [ # c1\n  1,\n  2\n  ]\nz: 1\n", lambda doc: edit(doc["k"])
     )
 
-    items = b"".join(b"    %d,\n" % item for item in expected)[:-2] + b"\n"
-    assert in_place == rebuilt == b"k: [\n    # c1\n" + items + b"  ]\nz: 1\n"
+    items = [b"%d" % item for item in expected]
+    assert in_place == b"k: [ # c1\n  " + b",\n  ".join(items) + b"\n  ]\nz: 1\n"
+    assert (
+        rebuilt == b"k: [\n    # c1\n    " + b",\n    ".join(items) + b"\n  ]\nz: 1\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2317,6 +2320,73 @@ def test_a_deleted_flow_item_behind_a_new_first_one_takes_its_comment_along() ->
     assert in_place == rebuilt == b"k: [\n    # c1\n    9,\n    3\n  ]\nz: 1\n"
 
 
+def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
+    """An edit that sets the comment above the first item of `k`."""
+    return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)
+
+
+@pytest.mark.parametrize(
+    ("source", "edits", "in_place", "comment"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), lambda doc: doc["k"].pop(0)],
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            "c1",
+            id="added-and-deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [
+                lambda doc: doc["k"].insert(0, 9),
+                _set_first_comment("changed"),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [\n    # changed\n    1,\n    2\n  ]\n",
+            "changed",
+            id="added-changed-and-deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), _set_first_comment(None)],
+            b"k: [\n  9,\n  1,\n  2\n  ]\n",
+            None,
+            id="added-and-taken-off",
+        ),
+        pytest.param(
+            b"k: [ #  c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), _set_first_comment("c1")],
+            b"k: [\n    # c1\n    9,\n    1,\n    2\n  ]\n",
+            "c1",
+            id="added-and-set-without-its-blank",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [_set_first_comment("mine"), lambda doc: doc["k"].pop(0)],
+            b"k: [\n  2\n  ]\n",
+            None,
+            id="set-on-the-first-item-and-deleted",
+        ),
+    ],
+)
+def test_the_first_flow_item_reads_back_with_the_comments_it_has(
+    source: bytes,
+    edits: list[Callable[[Any], Any]],
+    in_place: bytes,
+    comment: str | None,
+) -> None:
+    """What is written in place has the opening comments the first item holds."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    for edit in edits:
+        edit(doc)
+
+    assert doc.node["k"][0].comment_before == comment
+    assert doc.to_yaml() == in_place
+    for output in (in_place, reemit.emit_from_tree(doc)):
+        assert yamlrocks.loads(output, option=RT).node["k"][0].comment_before == comment
+
+
 def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:
     """After the first item is deleted, the comments above it read from the next."""
     doc = yamlrocks.loads(b"k: [ # open\n  1,\n  # own\n  2\n  ]\n", option=RT)
@@ -2326,18 +2396,9 @@ def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:
     assert doc.node["k"][0].comment_before == "open\nown"
 
 
-@pytest.mark.parametrize(
-    ("comment", "expected"),
-    [
-        pytest.param(None, b"k: [\n    # c3\n    2\n  ]\nz: 1\n", id="taken-off"),
-        # The comment an edit set in their place opens the list now, and stays.
-        pytest.param(
-            "other", b"k: [\n    # other\n    # c3\n    2\n  ]\nz: 1\n", id="replaced"
-        ),
-    ],
-)
+@pytest.mark.parametrize("comment", [None, "other"], ids=["taken-off", "replaced"])
 def test_a_comment_taken_off_a_flow_item_does_not_come_back(
-    comment: str | None, expected: bytes
+    comment: str | None,
 ) -> None:
     """Deleting the first item leaves no comment an edit had taken off it."""
 
@@ -2348,4 +2409,4 @@ def test_a_comment_taken_off_a_flow_item_does_not_come_back(
     source = b"k: [ # c1\n  # c2\n  1,\n  # c3\n  2\n  ]\nz: 1\n"
     in_place, rebuilt = _edit_both_ways(source, edit)
 
-    assert in_place == rebuilt == expected
+    assert in_place == rebuilt == b"k: [\n    # c3\n    2\n  ]\nz: 1\n"

@@ -689,19 +689,49 @@ impl Splicer<'_> {
             layout.indentation?;
         }
 
+        // The comments that open the list are the first entry's. Another
+        // entry that is first now took them over, and the source still has
+        // them where they were: the list is written here while the two are
+        // the same. An edit that changed them since is for a rebuild.
+        //
+        // The first entry loaded with the list can have them back from one an
+        // edit put in front of it and took out again. It is checked as well,
+        // unless an edit of its own comments is on record, which is written
+        // with it.
+        let first = entries.iter().position(|entry| !entry.removed);
+        let is_checked = |first: &usize| {
+            let retouched = matches!(
+                entries[*first].node.source_place(),
+                Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. })
+            );
+            loaded_index[*first] != Some(0) || !retouched
+        };
+        if let Some(first) = first.filter(is_checked) {
+            self.opens_as_the_source_does(entries[first], loaded_index[first], &items, &inner)?;
+        }
+
         let column = node.span.column as usize;
         let mut kept_before: Option<usize> = None;
         for (position, &entry) in entries.iter().enumerate() {
             let Some(index) = loaded_index[position] else {
+                // A new item in front of all that stay, or in a list with
+                // items that share a line, is written right in front of the
+                // next one that stays. Comment lines above that one, which
+                // are its own, would end up above the new item.
+                let lands_at_next = kept_before.is_none() || layout.indentation.is_none();
+                if let Some(next) = kept_after[position].filter(|_| lands_at_next) {
+                    if !self.comment_lines_above_item(&items, next)?.is_empty() {
+                        return None;
+                    }
+                }
+
                 let next = kept_after[position].map(|next| &items[next]);
                 let before = kept_before.map(|kept| &items[kept]);
                 // A new first item took over the comments that open the
                 // list, which the source has above it already.
-                let head = match position {
-                    0 if self.opens_with_comments_of(entry, &items, inner.start) => {
-                        HeadInSource::Yes
-                    }
-                    _ => HeadInSource::No,
+                let head = match first == Some(position) {
+                    true => HeadInSource::Yes,
+                    false => HeadInSource::No,
                 };
                 let followed = stays_after[position];
                 self.write_flow_item(entry, before, next, followed, head, &layout)?;
@@ -983,33 +1013,39 @@ impl Splicer<'_> {
         (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
     }
 
-    /// Whether the comment lines above `entry`, an item an edit added in
-    /// front of a flow sequence, are the ones the source has between its
-    /// opening bracket, behind which `inner_start` is, and the first of
-    /// `items`: the comments that open the list, which a new first item takes
-    /// over. `false` for an item without any.
-    fn opens_with_comments_of(
+    /// Whether the comment lines above `entry`, the first entry of a flow
+    /// sequence now, are the ones the source has for it: those between the
+    /// opening bracket and the first of `items`, which open the list, and
+    /// for an entry loaded with the list, as the item at `loaded` of `items`,
+    /// the lines above that item as well. `inner` is what the brackets hold.
+    fn opens_as_the_source_does(
         &self,
         entry: Entry<'_>,
+        loaded: Option<usize>,
         items: &[FlowItem],
-        inner_start: usize,
-    ) -> bool {
-        let head = entry.node.comments().head;
+        inner: &Range<usize>,
+    ) -> Option<()> {
         let Some(first) = items.first() else {
-            return false;
+            return Some(());
         };
-        if head.is_empty() {
-            return false;
-        }
 
-        // Only blanks and comments stand there.
-        let in_front = &self.source[inner_start..first.start];
-        let in_source = in_front
-            .split(['\n', '\r'])
-            .filter_map(|line| line.split_once('#'))
-            .map(|(_, text)| text.trim());
+        let opening = comments_in(&self.source[inner.start..first.start]);
+        let own = match loaded {
+            Some(index) => {
+                let lines = self.comment_lines_above_item(items, index)?;
+                comments_in(&self.source[lines])
+            }
+            None => comments_in(""),
+        };
 
-        in_source.eq(head.iter().map(|comment| comment.text.trim()))
+        let held = emit::written_comments(entry.node).head;
+        let same = opening
+            .chain(own)
+            .map(|comment| (comment.text, comment.unspaced))
+            .eq(held
+                .iter()
+                .map(|comment| (&*comment.text, comment.unspaced)));
+        same.then_some(())
     }
 
     /// Where the items `loaded` of a flow sequence, those it was loaded with,
@@ -4229,6 +4265,14 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
     }
     lines.reverse();
     lines
+}
+
+/// The comments on the lines of `gap`, a part of a flow collection that
+/// holds only blanks and comments.
+fn comments_in(gap: &str) -> impl Iterator<Item = CommentText<'_>> {
+    gap.split(['\n', '\r'])
+        .filter_map(|line| line.split_once('#'))
+        .map(|(_, behind_sign)| CommentText::split(behind_sign))
 }
 
 /// Whether `node` was loaded with comment lines above it that an edit replaced

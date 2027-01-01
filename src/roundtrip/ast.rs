@@ -1893,9 +1893,10 @@ impl YamlNode {
         unedited: Option<ReplacedText>,
         mut removed: Vec<RemovedEntry>,
     ) {
+        let mut first_entry_went = false;
         if self.style == NodeStyle::Flow {
             self.hand_over_flow_blanks(&mut removed);
-            self.hand_over_opening_comments(&mut removed);
+            first_entry_went = self.hand_over_opening_comments(&mut removed);
         }
 
         // An entry an edit added was never in the source: without it, the
@@ -1906,6 +1907,20 @@ impl YamlNode {
             positions.sort_unstable_by(|a, b| b.cmp(a));
             for position in positions {
                 self.forget_entry(position);
+            }
+            // A first entry that went had the comments that open the
+            // collection, and may have left others than it took over to the
+            // one that is first now. Only a changed collection gets those
+            // written: it is changed the way one that lost entries is, having
+            // lost none.
+            if first_entry_went {
+                self.modified = true;
+                if let (None, Some(text)) = (self.source_place(), unedited) {
+                    self.set_source_place(Some(Box::new(SourcePlace::WithoutEntries {
+                        text,
+                        removed: RemovedEntries::default(),
+                    })));
+                }
             }
             return;
         }
@@ -2036,23 +2051,34 @@ impl YamlNode {
     /// that has them. Without any entry left they go with the removed one.
     ///
     /// [`take_over_opening_comments`]: Self::take_over_opening_comments
-    fn hand_over_opening_comments(&mut self, removed: &mut [RemovedEntry]) {
+    ///
+    /// Returns whether the first entry went and left another one first, with
+    /// or without comments to hand over: an edit can have taken them off it.
+    fn hand_over_opening_comments(&mut self, removed: &mut [RemovedEntry]) -> bool {
         let Some(gone) = removed.iter_mut().find(|gone| gone.position == 0) else {
-            return;
+            return false;
         };
         let Some(heir) = self.flow_entry_start_mut(0) else {
-            return;
+            return false;
         };
 
         let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
         heir.take_over_opening_comments(gone);
+        true
     }
 
     /// Take the comment lines above `first`, until now the first entry of a
     /// flow collection, over for this node, which takes its place: a new
     /// entry in front of it, or the next one when it is deleted. They go above
     /// the ones this node has.
+    ///
+    /// Comment lines an edit set on `first` are its own, and stay on it: the
+    /// ones it was loaded with, which opened the collection, are gone then.
     pub fn take_over_opening_comments(&mut self, first: &mut Self) {
+        if first.has_edited_head_comments() {
+            return;
+        }
+
         let mut opening = std::mem::take(first.place_head_comments_mut());
         if opening.is_empty() {
             return;
@@ -2061,6 +2087,21 @@ impl YamlNode {
         let kept = self.place_head_comments_mut();
         opening.append(kept);
         *kept = opening;
+    }
+
+    /// Whether an edit changed the comment lines above this node since it was
+    /// loaded.
+    fn has_edited_head_comments(&self) -> bool {
+        let (Some(SourcePlace::Retouched { comments, .. })
+        | Some(SourcePlace::Rewritten { comments, .. })) = self.source_place()
+        else {
+            return false;
+        };
+
+        let texts = |head: &[HeadComment]| -> Vec<Box<str>> {
+            head.iter().map(|comment| comment.text.clone()).collect()
+        };
+        texts(&comments.head) != texts(self.comments().head)
     }
 
     /// The comment lines above this node in the file that holds it, to change

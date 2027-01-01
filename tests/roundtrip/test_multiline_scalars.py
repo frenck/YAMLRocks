@@ -163,25 +163,17 @@ def test_multiline_scalar_too_shallow_for_its_new_indent_moves_in(text: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("src", "out"),
+    "src",
     [
-        pytest.param(
-            "a: 1\n? x\n\n  y\n: v\n",
-            'a: 2\n? "x\\ny"\n: v\n',
-            id="explicit-block-key",
-        ),
-        pytest.param(
-            "a: 1\nf: {x\n\n  y: v}\n",
-            'a: 2\nf: {"x\\ny": v}\n',
-            id="flow-mapping-key",
-        ),
+        pytest.param("a: 1\n? x\n\n  y\n: v\n", id="explicit-block-key"),
+        pytest.param("a: 1\nf: {x\n\n  y: v}\n", id="flow-mapping-key"),
     ],
 )
-def test_multiline_key_is_rebuilt_on_one_line(src: str, out: str) -> None:
-    """A multi-line scalar key is double-quoted on re-emit, never written raw."""
+def test_multiline_key_keeps_its_lines(src: str) -> None:
+    """A multi-line scalar key comes back on its lines where a key can have them."""
     emitted = edited(src)
 
-    assert emitted == out.encode()
+    assert emitted == src.replace("a: 1", "a: 2").encode()
     assert yamlrocks.loads(emitted) == expected(src)
 
 

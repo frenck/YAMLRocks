@@ -643,7 +643,7 @@ def test_comments_on_both_lines_of_a_flow_value_are_kept(introducer: bytes) -> N
         pytest.param(b"[1, 2]: v # c\n", None, id="implicit"),
         pytest.param(b"[1, 2]: # c\n  - v\n", None, id="block-value"),
         pytest.param(b"? [1, 2] # c\n: v\n", b"? [1, 2]\n# c\n: v\n", id="explicit"),
-        pytest.param(b"? {x: 1} # c\n", b"? {x: 1}\n: # c\n", id="explicit-no-value"),
+        pytest.param(b"? {x: 1} # c\n", None, id="explicit-no-value"),
     ],
 )
 def test_comment_behind_a_flow_key_stays_out_of_the_key(
@@ -2011,3 +2011,169 @@ def test_a_comment_behind_a_tab_stays_left_of_an_indented_root() -> None:
     assert doc.node.comment_after == "outer\ncontinuation"
     assert again.node.comment_after == "outer\ncontinuation"
     assert again.node["a"].comment_after is None
+
+
+def _comments_in(text: bytes) -> list[bytes]:
+    """Every numbered comment of `text`, in no particular order."""
+    return sorted(COMMENT.findall(text))
+
+
+def _edit_both_ways(source: bytes, edit: Callable[[Any], Any]) -> tuple[bytes, bytes]:
+    """`source` after `edit`, as written in place and as rebuilt from the tree."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    edit(doc)
+
+    in_place, rebuilt = doc.to_yaml(), reemit.emit_from_tree(doc)
+    data = doc.to_dict()
+    for output in (in_place, rebuilt):
+        assert yamlrocks.loads(output) == data
+        assert not re.search(r"c\d", repr(data))
+    return in_place, rebuilt
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"-\n  &a # c1\n  v\n- 1\n",
+            lambda doc: doc.__setitem__(0, None),
+            b"# c1\n-\n  &a\n- 1\n",
+            id="item-left-empty",
+        ),
+        pytest.param(
+            b"- &a\n  !t # c1\n  v\n- 1\n",
+            lambda doc: doc.__setitem__(0, None),
+            b"# c1\n- &a\n  !t\n- 1\n",
+            id="item-left-empty-with-a-tag-below",
+        ),
+        pytest.param(
+            b"? k\n:\n  &a # c1\n  v\nz: 1\n",
+            lambda doc: doc.__setitem__("k", None),
+            b"? k\n# c1\n:\n  &a\nz: 1\n",
+            id="explicit-key-left-empty",
+        ),
+        pytest.param(
+            b"? k\n:\n  &a # c1\n  v\nz: 1\n",
+            lambda doc: doc.__setitem__("k", 5),
+            b"? k\n# c1\n: &a 5\nz: 1\n",
+            id="explicit-key-given-a-number",
+        ),
+        pytest.param(
+            b"? k\n:\n  &a # c1\n  v\nz: 1\n",
+            lambda doc: doc.__setitem__("k", "a\nb\n"),
+            b"? k\n# c1\n: &a |\n  a\n  b\nz: 1\n",
+            id="explicit-key-given-text-over-lines",
+        ),
+        pytest.param(
+            b"? k # c1\n: v\nz: 1\n",
+            lambda doc: doc.__setitem__("k", [1, 2]),
+            b"? k\n:\n# c1\n- 1\n- 2\nz: 1\n",
+            id="comment-behind-the-key-goes-above-a-new-list",
+        ),
+        pytest.param(
+            b"? k # c1\n: v\nz: 1\n",
+            lambda doc: doc.__setitem__("k", {"n": 1}),
+            b"? k\n:\n  # c1\n  n: 1\nz: 1\n",
+            id="comment-behind-the-key-goes-above-a-new-mapping",
+        ),
+        pytest.param(
+            b"k: [1,\n  # gone\n  2, 3,\n  4]\n",
+            lambda doc: doc["k"].pop(1),
+            b"k: [1,\n  3,\n  4]\n",
+            id="comment-above-a-flow-item-goes-with-it",
+        ),
+        pytest.param(
+            b"k: [1, 2,\n  3 # gone\n  ]\n",
+            lambda doc: doc["k"].pop(2),
+            b"k: [1, 2\n  ]\n",
+            id="comment-behind-the-last-flow-item-goes-with-it",
+        ),
+    ],
+)
+def test_an_edit_keeps_every_comment_once(
+    source: bytes, edit: Callable[[Any], Any], expected: bytes
+) -> None:
+    """A comment the new value has no room for moves, and is not lost or doubled."""
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == expected
+    assert _comments_in(in_place) == _comments_in(source)
+    assert b"gone" not in in_place
+
+
+def _copy(target: Any, source: Any) -> Callable[[Any], Any]:
+    """An edit that writes the node at path `source` over the entry at `target`."""
+
+    def edit(doc: Any) -> None:
+        node = doc.node
+        for step in source:
+            node = node[step]
+        container = doc
+        for step in target[:-1]:
+            container = container[step]
+        container[target[-1]] = node
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected", "copied"),
+    [
+        pytest.param(
+            b"l:\n- # c1\n  v # c2\nf: [1, 2]\n",
+            _copy(("f", 0), ("l", 0)),
+            b"l:\n- # c1\n  # c2\n  v\nf: [\n    # c2\n    v,\n    2\n  ]\n",
+            [b"c2"],
+            id="into-a-flow-list",
+        ),
+        pytest.param(
+            b"# c1\n? k # c2\n:\n? e\n: 1\n",
+            _copy(("e",), ("k",)),
+            b"# c1\n? k\n# c2\n:\n? e\n# c2\n:\n",
+            [b"c2"],
+            id="to-an-explicit-key",
+        ),
+        pytest.param(
+            b"q:\n  - 1\n  # c1\nl:\n- 2\n# c2\n",
+            _copy(("l",), ("q",)),
+            b"q:\n  - 1\n  # c1\nl:\n  - 1\n  # c1\n  # c2\n",
+            [b"c1"],
+            id="over-a-list-with-a-comment-below",
+        ),
+        pytest.param(
+            b"k: # c1\n  | # c2\n  t\nq:\n- # c3\n  2\n- 3\n",
+            _copy(("q", 0), ("k",)),
+            b"k: # c1\n  | # c2\n  t\nq:\n- # c3\n  | # c2\n  t\n- 3\n",
+            [b"c2"],
+            id="comment-behind-a-block-scalar-header",
+        ),
+    ],
+)
+def test_a_copy_brings_every_comment_once(
+    source: bytes,
+    edit: Callable[[Any], Any],
+    expected: bytes,
+    copied: list[bytes],
+) -> None:
+    """A copy adds its own comments to the ones in the file, each of them once."""
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == expected
+    assert _comments_in(in_place) == sorted(_comments_in(source) + copied)
+
+
+@pytest.mark.parametrize("comment", [None, "other"], ids=["taken-off", "replaced"])
+def test_a_comment_taken_off_a_flow_item_does_not_come_back(
+    comment: str | None,
+) -> None:
+    """Deleting the first item leaves no comment an edit had taken off it."""
+
+    def edit(doc: Any) -> None:
+        doc.node["k"][0].comment_before = comment
+        del doc["k"][0]
+
+    source = b"k: [ # c1\n  # c2\n  1,\n  # c3\n  2\n  ]\nz: 1\n"
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == b"k: [\n    # c3\n    2\n  ]\nz: 1\n"

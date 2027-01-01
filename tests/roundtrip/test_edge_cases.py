@@ -589,12 +589,10 @@ def test_a_block_scalar_keeps_its_own_last_line_break(
 
 
 def test_a_block_scalar_key_keeps_its_last_line_break() -> None:
-    """A key that ends the output in place, its `:` left out, keeps the line break of its text."""
+    """A key that ends the output, its `:` left out, keeps the line break of its text."""
     doc = yamlrocks.loads(b"a:\n  ? |\n    t\nb: 2", option=RT)
     del doc["b"]
-    assert doc.to_yaml() == b"a:\n  ? |\n    t\n"
-    # A rebuild writes the `:`, which ends in none.
-    assert reemit.emit_from_tree(doc) == b"a:\n  ? |\n    t\n  :"
+    assert reemit.emit_both_ways(doc) == b"a:\n  ? |\n    t\n"
 
 
 def test_a_document_of_load_all_ends_like_its_part_of_the_stream() -> None:

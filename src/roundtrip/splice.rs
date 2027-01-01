@@ -711,6 +711,18 @@ impl Splicer<'_> {
                         None => items[index.checked_sub(1)?].end..item.end,
                     },
                 };
+                // An item on a line with others can have comments around it that
+                // are not in that cut, but go with it.
+                if layout.indentation.is_none() {
+                    let goes_last = kept_after[position].is_none();
+                    self.leaves_no_comments_of_item(&items, index, goes_last, inner.end)?;
+                }
+                // The comments above the first item stay, unless an edit took
+                // them off it.
+                if index == 0 && lost_loaded_head(entry.node) {
+                    return None;
+                }
+
                 // A comment runs to the end of its line, so only a cut over
                 // lines can take one along.
                 if source[cut.clone()].contains(['\n', '\r']) {
@@ -959,6 +971,35 @@ impl Splicer<'_> {
 
         // Nothing but blanks and comments is left for the brackets to hold.
         (skip_flow_blanks(source, at) == inner.end).then_some(items)
+    }
+
+    /// Whether no comment that goes with the deleted item at `index` of `items`
+    /// stays behind, for a list with items that share a line. Where an item
+    /// that stays follows, the one behind it is cut out with it, but those on
+    /// the lines above it are not. Where none does (`goes_last`) it is the
+    /// other way around: one behind the last item, in front of the
+    /// `closing_bracket`, is not cut out.
+    fn leaves_no_comments_of_item(
+        &self,
+        items: &[FlowItem],
+        index: usize,
+        goes_last: bool,
+        closing_bracket: usize,
+    ) -> Option<()> {
+        let source = self.source;
+        let item = &items[index];
+
+        let left_behind = if goes_last {
+            // The cut of a later item that goes too starts behind this one.
+            let is_last = index + 1 == items.len();
+            is_last.then(|| first_line(&source[item.end..closing_bracket]))
+        } else {
+            // Nothing when the item before it is on the same line.
+            let before = index.checked_sub(1).map(|before| &items[before]);
+            before.and_then(|before| source.get(self.flow_line_end(before)..item.start))
+        };
+        let leaves_comment = left_behind.is_some_and(|text| text.contains('#'));
+        (!leaves_comment).then_some(())
     }
 
     /// Where the lines of `item`, an item of a flow sequence on lines of its
@@ -1587,7 +1628,7 @@ impl Splicer<'_> {
         let floor = if node_column > column {
             node_column
         } else {
-            match last_block_entry(node) {
+            match node.last_block_entry() {
                 Some(inner) => inner.span.column as usize,
                 None => return 0,
             }
@@ -1932,7 +1973,7 @@ impl Splicer<'_> {
         let mut lines = comment_lines_below(source, end);
         let mut own_start = end;
         if !place_is_root(place) {
-            if let Some(inner) = last_block_entry(node) {
+            if let Some(inner) = node.last_block_entry() {
                 // Where an edit left that block is not known.
                 if inner.source_place().is_some() {
                     return None;
@@ -2649,6 +2690,11 @@ impl Splicer<'_> {
         if self.ends_in_comment_of_entry(node, &old, place) {
             return None;
         }
+        // Only the text of a value is written between the brackets. Comments a
+        // copied one brings along have no place there.
+        if in_flow && !has_comments_in_front(self.source, old.range.start, node.comments().head) {
+            return None;
+        }
         if !in_flow && self.needs_all_lines(node, &old, place) {
             return self.write_all_lines(node, &old, place);
         }
@@ -2751,7 +2797,7 @@ impl Splicer<'_> {
         own > 0 && own > comment_lines_in(self.foot_lines_in_source(old, place))
     }
 
-    /// Whether the comment that ends `node` is one the source has right below
+    /// Whether a comment that ends `node` is one the source has right below
     /// the old value, at the column of its entry. A list at the column of its
     /// key owns such a comment where it ends the document:
     ///
@@ -2762,19 +2808,19 @@ impl Splicer<'_> {
     /// ```
     ///
     /// Any other value has it further in. Left where it is, it would be there
-    /// twice.
+    /// twice. A copied value has it below the comments it brought along.
     fn ends_in_comment_of_entry(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
-        let Some(own) = below_foot_comments(node).next() else {
+        if old.form != OldForm::BlockCollection || place_is_root(place) {
+            return false;
+        }
+
+        // Those further in come first, and are written over.
+        let further_in = self.foot_lines_in_source(old, place);
+        let below = comment_lines_below(self.source, self.line_after(old) + further_in.len());
+        let Some((_, first)) = below.first() else {
             return false;
         };
-        let is_list_at_entry = old.form == OldForm::BlockCollection
-            && self.foot_lines_in_source(old, place).is_empty()
-            && !matches!(place, Place::Root);
-
-        is_list_at_entry
-            && comment_lines_below(self.source, self.line_after(old))
-                .first()
-                .is_some_and(|(_, text)| *text == own.text.trim())
+        below_foot_comments(node).any(|own| *first == own.text.trim())
     }
 
     /// Whether `node` has more comment lines between its key or dash and its
@@ -2805,11 +2851,15 @@ impl Splicer<'_> {
         if place.has_explicit_key() && behind_indicator.trim_start().starts_with('#') {
             return None;
         }
+        self.comments_above_stay(node, start, old, place)?;
         let mut entry = node.clone();
         self.keep_comments_around(start, old, place, &mut entry)?;
 
         let text = self.emitted_entry(&entry, place, column)?;
         let foot = self.foot_lines_in_source(old, place);
+        if !self.ends_in_lines(old, foot, place) {
+            return None;
+        }
         let end = match foot.trim_end_matches(['\n', '\r']).len() {
             0 => old.range.end,
             foot_length => self.line_after(old) + foot_length,
@@ -2924,6 +2974,31 @@ impl Splicer<'_> {
             .map_or(0, |at| at + 1);
         let floor = (Self::entry_column(place) + 1).max(old.range.start - line_start);
         &source[after..after + indented_comment_lines(source, after, floor, usize::MAX)]
+    }
+
+    /// Whether the comment lines of `foot`, further in than the entry at
+    /// `place`, are all ones that ended the old value. A list at the column of
+    /// its key has none itself, only a block its last item holds does. Any
+    /// other is a comment above the next entry:
+    ///
+    /// ```yaml
+    /// a:
+    /// - 1
+    ///   # above b
+    /// b: 2
+    /// ```
+    fn ends_in_lines(&self, old: &OldValue, foot: &str, place: Place<'_>) -> bool {
+        let line_start = line_start_of(self.source, old.range.start);
+        if old.range.start - line_start > Self::entry_column(place) {
+            return true;
+        }
+
+        lines_of(foot)
+            .filter(|line| matches!(comment_text(line), Some(Some(_))))
+            .all(|line| {
+                old.last_block_column
+                    .is_some_and(|column| blanks_at(line, 0) >= column)
+            })
     }
 
     /// The column of the entry at `place`: its key's, its dash's, or 0.
@@ -3306,6 +3381,83 @@ impl Splicer<'_> {
         Some((start, column))
     }
 
+    /// Whether the comments the emitter puts above the dash of `node`, or above
+    /// the `:` of an explicit key, are there in the source. `node` is written
+    /// over the source from `start` on, at that dash or behind that `:`, which
+    /// leaves everything above it as it is.
+    fn comments_above_stay(
+        &self,
+        node: &YamlNode,
+        start: usize,
+        old: &OldValue,
+        place: Place<'_>,
+    ) -> Option<()> {
+        match place {
+            Place::Item { .. } => self.comments_above_dash_stay(node, start),
+            Place::Value { key, .. } if key.explicit_key => {
+                let key_end = self.in_source(key.end_offset)?;
+                self.comments_above_colon_stay(node, key_end..start, old)
+            }
+            Place::Value { .. } | Place::Root => Some(()),
+        }
+    }
+
+    /// [`comments_above_stay`](Self::comments_above_stay) for an item with its
+    /// dash at `dash`. An item left empty has the comments below its dash moved
+    /// above it, where nothing is written. One behind the header of a block
+    /// scalar is written there.
+    fn comments_above_dash_stay(&self, node: &YamlNode, dash: usize) -> Option<()> {
+        let mut above = emit::comments_above_dash(node, self.null_style);
+        above.retain(|comment| !comment.behind_header);
+        if above.is_empty() {
+            return Some(());
+        }
+
+        let line_start = dash - first_line_before(self.source, dash).len();
+        let lines = comment_lines_above(self.source, line_start);
+        let in_source: Vec<&str> = lines.iter().map(|(_, text)| *text).collect();
+        let above: Vec<&str> = above.iter().map(|comment| comment.text.trim()).collect();
+        in_source.ends_with(&above).then_some(())
+    }
+
+    /// [`comments_above_stay`](Self::comments_above_stay) for the value of an
+    /// explicit key, which `above_value` runs from the end of, past its `:`.
+    /// Comments below that `:` are moved above it, where nothing is written. A
+    /// new block collection has the ones above the `:` below it instead, where
+    /// they would be a second time.
+    fn comments_above_colon_stay(
+        &self,
+        node: &YamlNode,
+        above_value: Range<usize>,
+        old: &OldValue,
+    ) -> Option<()> {
+        let source = self.source;
+        let in_source: Vec<&str> = lines_of(source.get(above_value.clone())?)
+            .filter_map(|line| comment_text(line).flatten())
+            .collect();
+
+        // A comment behind the `:` and an anchor or tag is one above the value
+        // in the tree. A value on that line has it behind it (see
+        // `keep_comments_around`).
+        let line = first_line(source.get(above_value.end..old.range.start)?);
+        let behind_colon = comment_start_in(line).map(|at| line[at + 1..].trim());
+
+        if node.source().is_none() && node.is_filled_block_collection() {
+            let is_there = |text: &str| in_source.contains(&text) || behind_colon == Some(text);
+            let head = node.comments().head;
+            let any_twice = head.iter().any(|comment| is_there(comment.text.trim()));
+            return (!any_twice).then_some(());
+        }
+
+        let mut above: Vec<&str> = emit::head_above_colon(node)
+            .map(|comment| comment.text.trim())
+            .collect();
+        if let Some(kept) = above.iter().position(|text| behind_colon == Some(*text)) {
+            above.remove(kept);
+        }
+        in_source.ends_with(&above).then_some(())
+    }
+
     /// Have `entry` hold the comments on the lines written over from `start`
     /// through the end of `old`. `None` when they have no place in it.
     fn keep_comments_around(
@@ -3408,6 +3560,11 @@ impl Splicer<'_> {
                 OldForm::BlockScalar => first_line(&source[old.range.clone()]),
                 OldForm::Empty | OldForm::Inline => rest_of_line,
             };
+            // A copied block scalar can bring one behind its header.
+            let mut behind_header = node.comments().head_behind_header();
+            if behind_header.any(|comment| !commented_line.ends_with(comment.text.trim())) {
+                return None;
+            }
             keep_comment_of(commented_line, &mut entry)?;
 
             // The text of a block scalar or a collection lines up with the
@@ -3470,6 +3627,7 @@ impl Splicer<'_> {
             return self.write_over_lines(text, old.range.start, old.range.end);
         }
 
+        self.comments_above_stay(node, start, old, place)?;
         self.keep_comments_around(start, old, place, &mut entry)?;
         let text = self.emitted_entry(&entry, place, column)?;
         self.write_over_lines(&text, start, old.range.end)
@@ -3599,6 +3757,7 @@ impl Splicer<'_> {
             return Some(OldValue {
                 form: OldForm::Empty,
                 range: at..at,
+                last_block_column: None,
             });
         }
 
@@ -3615,6 +3774,7 @@ impl Splicer<'_> {
         Some(OldValue {
             form,
             range: start..start + length,
+            last_block_column: replaced.last_block_column,
         })
     }
 
@@ -3712,6 +3872,8 @@ struct OldValue {
     /// line break that ends it. An empty value has its range where a value
     /// would go.
     range: Range<usize>,
+    /// The column of the block collection its last entry held.
+    last_block_column: Option<usize>,
 }
 
 /// The length of `text` up to the line break that ends its last line, when it
@@ -3972,6 +4134,58 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
     lines
 }
 
+/// Whether `node` was loaded with comment lines above it that an edit replaced
+/// or took off. The source still holds them.
+fn lost_loaded_head(node: &YamlNode) -> bool {
+    match node.source_place() {
+        Some(SourcePlace::Retouched { comments, .. } | SourcePlace::Rewritten { comments, .. }) => {
+            let loaded = comments.view().head;
+            !loaded.is_empty() && !same_head_lines(loaded, node.comments().head)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the lines in front of the value at `start`, an entry of a flow
+/// collection, end in the comments `head`. The first of them can be behind what
+/// comes before the value (`[1, # note`).
+fn has_comments_in_front(source: &str, start: usize, head: &[HeadComment]) -> bool {
+    // A line between them is blank, or has the anchor or tag.
+    let holds_only_properties = |line: &str| {
+        line.split_whitespace()
+            .all(|token| token.starts_with(['&', '!']))
+    };
+    let mut line_start = line_start_of(source, start);
+    if !head.is_empty() && !holds_only_properties(&source[line_start..start]) {
+        return false;
+    }
+
+    for comment in head.iter().rev() {
+        let text = comment.text.trim();
+        loop {
+            if line_start == 0 {
+                return false;
+            }
+            let without_break = source[..line_start]
+                .strip_suffix("\r\n")
+                .unwrap_or(&source[..line_start - 1]);
+            line_start = line_start_of(source, without_break.len());
+            let line = without_break[line_start..].trim_end_matches([' ', '\t']);
+
+            let ends_in_comment = line
+                .strip_suffix(text)
+                .is_some_and(|before| before.trim_end_matches([' ', '\t']).ends_with('#'));
+            if ends_in_comment {
+                break;
+            }
+            if !holds_only_properties(line) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// How many comment lines `between`, the source from a key or dash up to its
 /// value, holds below its first line.
 fn comment_lines_below_first(between: &str) -> usize {
@@ -3992,17 +4206,6 @@ pub(super) fn below_foot_comments(node: &YamlNode) -> impl Iterator<Item = &Foot
         .foot
         .iter()
         .filter(|comment| !comment.is_in_brackets())
-}
-
-/// The block collection that is the last entry of the block collection
-/// `node`, which the comments right below `node`'s content can end.
-fn last_block_entry(node: &YamlNode) -> Option<&YamlNode> {
-    let last = match &node.kind {
-        YamlNodeKind::Mapping(pairs) => &pairs.last()?.1,
-        YamlNodeKind::Sequence(items) => items.last()?,
-        _ => return None,
-    };
-    (node.style == NodeStyle::Block && last.is_filled_block_collection()).then_some(last)
 }
 
 /// The length of the lines from `start` on through the last comment line, of

@@ -1653,8 +1653,13 @@ fn entry_line(key: &YamlNode, column: u32, input: &str) -> u32 {
 /// is no indentation, so it says nothing about what the comment belongs to.
 fn on_own_line(comment: &Comment, input: &str) -> bool {
     let line_start = comment.span.offset - blanks_in_front(comment.span.offset, input).len();
-    let opens_line = line_start == 0 || matches!(input.as_bytes()[line_start - 1], b'\n' | b'\r');
-    opens_line && !input[line_start..comment.span.offset].contains('\t')
+    opens_its_line(comment, input) && !input[line_start..comment.span.offset].contains('\t')
+}
+
+/// Whether nothing but blanks stands in front of `comment` on its line.
+fn opens_its_line(comment: &Comment, input: &str) -> bool {
+    let line_start = comment.span.offset - blanks_in_front(comment.span.offset, input).len();
+    line_start == 0 || matches!(input.as_bytes()[line_start - 1], b'\n' | b'\r')
 }
 
 /// The columns the comment lines above a node are counted from (see
@@ -1747,6 +1752,12 @@ fn marker_above(
         Intro::None if !is_block_collection(node) => ':',
         Intro::None | Intro::AfterKey(..) | Intro::AfterDash(_) => return None,
     };
+    // Without one of its own right above the comments, the marker there is that
+    // of another entry, which can be one further in (`k:`, `  ?`, ` # c`, `b: 1`).
+    let has_no_marker = is_key && !node.explicit_key;
+    if has_no_marker || marker_below_comments(node, marker, first_comment_line, context) {
+        return None;
+    }
 
     // The text of a scalar above can hold such a line as well, which is no
     // marker: only the lines below that text are looked at.
@@ -1754,6 +1765,27 @@ fn marker_above(
 
     // The first comment can trail the marker (`? # note`), so its line counts.
     marker_alone_above(first_line..first_comment_line + 1, marker, context)
+}
+
+/// Whether `marker` (`?` or `:`), the one of `node`, stands below the first of
+/// the comments above that node, which is on `first_comment_line`.
+fn marker_below_comments(
+    node: &YamlNode,
+    marker: char,
+    first_comment_line: u32,
+    context: &CommentContext<'_>,
+) -> bool {
+    let node_line = node.span.line;
+    let line = first_line_with_content(first_comment_line + 1, node_line, context);
+    let rest = &context.input[context.line_starts[line as usize]..];
+    let text = if line >= node_line {
+        &context.input[context.line_starts[node_line as usize]..node.span.offset]
+    } else {
+        without_comment(&rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())])
+    };
+
+    text.split([' ', '\t'])
+        .any(|word| word.strip_prefix(marker) == Some(""))
 }
 
 /// The column of `marker` (`?` or `:`) when it stands alone on the last of
@@ -3252,6 +3284,10 @@ fn visit_for_comments_inner(
     }
 
     if is_value && !unplaced {
+        // A value left out with its `:` is at the end of its key. Below an empty
+        // block scalar (`? |`) that is the line below, where a comment on a
+        // line of its own is not behind the key.
+        //
         // Only a flow collection and a scalar can end on another line than
         // they start on, with a comment behind that end. A block scalar ends
         // where the next line starts, and a comment there is not behind it.
@@ -3271,6 +3307,7 @@ fn visit_for_comments_inner(
             if comment.span.line == own_line
                 && comment.span.column >= own_column
                 && (empty_at.is_some() || !content_before(node, comment, context.input))
+                && !(node.colon_left_out() && opens_its_line(comment, context.input))
             {
                 let line_end_blanks = state.copy_blanks(&comment.line_end_blanks);
                 if node.comments().inline.is_some() {
@@ -3912,6 +3949,23 @@ fn follows_colon(input: &str, span: Span) -> bool {
         .is_some_and(|before| input.as_bytes().get(before) == Some(&b':'))
 }
 
+/// Whether the value left out at `value` has a `:` in front of it, behind the
+/// explicit key of a block mapping that ends at `key_end`.
+///
+/// Without one, `value` is at the next token or at the end of the input. What
+/// ends there in a `:` can be the key itself (`? *name:`, `? - a:`), or a
+/// comment below it (`# note:`).
+fn has_value_indicator(input: &str, key_end: usize, value: Span) -> bool {
+    if value.offset <= key_end || !follows_colon(input, value) {
+        return false;
+    }
+
+    let behind_key = &input[key_end..value.offset];
+    let line_start = behind_key.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    let line = &behind_key[line_start..];
+    without_comment(line).len() == line.len()
+}
+
 /// Whether `span` sits on a flow entry's `,`.
 fn at_flow_entry(input: &str, span: Span) -> bool {
     input.as_bytes().get(span.offset) == Some(&b',')
@@ -4281,6 +4335,9 @@ impl<'input> Composer<'input> {
             None => (None, None),
         };
         self.state.finish_node(&mut node, anchor, tag, end)?;
+        if self.in_flow || behind_indicator {
+            node.set_text_floor(self.line_floor);
+        }
         Ok(node)
     }
 
@@ -4344,6 +4401,11 @@ impl<'input> Composer<'input> {
                 inline_key_end.or((key.style == NodeStyle::Flow).then_some(key.end_offset));
 
             let value_event = self.next_event()?;
+            let key_end = key.end_offset.max(past_indicator(explicit));
+            let colon_left_out = !flow
+                && explicit.is_some()
+                && is_missing_node(&value_event)
+                && !has_value_indicator(self.state.input, key_end, value_event.span);
             let mut value = if is_missing_node(&value_event) {
                 // The parser places a value left out after a `:` just past it
                 // (`key:`, `{a: , b: 1}`). With no `:` at all it stands at the
@@ -4355,7 +4417,7 @@ impl<'input> Composer<'input> {
                 // trailing the key stays the entry's own. A block collection
                 // key's value gets no position.
                 let input = self.state.input;
-                let span = if follows_colon(input, value_event.span)
+                let span = if (!colon_left_out && follows_colon(input, value_event.span))
                     || (flow && at_flow_entry(input, value_event.span))
                 {
                     value_event.span
@@ -4364,7 +4426,9 @@ impl<'input> Composer<'input> {
                 } else {
                     Span::default()
                 };
-                YamlNode::new(YamlNodeKind::Null, span)
+                let mut value = YamlNode::new(YamlNodeKind::Null, span);
+                value.set_colon_left_out(colon_left_out);
+                value
             } else {
                 self.behind_indicator = !flow && explicit.is_some();
                 self.compose_node(value_event)?
@@ -6650,7 +6714,7 @@ emits "a:\nb: 1\n""#,
 map 0:0@0..0:3@3 Block | start false directives [] bom false None
   "a" Plain 0:2@2..0:3@3 explicit-key
   null 0:3@3..0:3@3
-emits "? a\n:\n""#,
+emits "? a\n""#,
             ),
             (
                 "?\n: v\n",

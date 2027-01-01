@@ -506,7 +506,41 @@ pub fn emit_pair(
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_comments_above_key(key, comment_behind_key(key), indent);
         emitter.write_indent(indent);
-        emitter.emit_block_pair(key, value, indent, false);
+        // What goes below it is not known here.
+        let place = PairPlace {
+            is_first: false,
+            colon_below: true,
+        };
+        emitter.emit_block_pair(key, value, place, indent);
+    })
+}
+
+/// The comments a rebuild writes above the dash of the block sequence item
+/// `node`, which [`emit_item`] leaves out.
+pub(super) fn comments_above_dash(node: &YamlNode, null_style: NullStyle) -> Vec<&HeadComment> {
+    RoundTripEmitter::new(null_style, DumpConfig::default()).head_above_dash(node)
+}
+
+/// The comments above the dash of an item that has others below that dash. One
+/// behind the header of a block scalar is written there: a copied scalar has it
+/// without the mark of a line below the dash.
+fn comments_above_open_dash(comments: CommentsView<'_>) -> impl Iterator<Item = &HeadComment> {
+    comments
+        .head_above_introducer()
+        .filter(|comment| !comment.behind_header)
+}
+
+/// The comments a rebuild writes between an explicit key (`? key`) and the `:`
+/// of its value `val`, which [`emit_mapping_value`] leaves out. Only a block
+/// collection writes its head itself, above its first entry.
+pub(super) fn head_above_colon(val: &YamlNode) -> impl Iterator<Item = &HeadComment> {
+    let comments = written_comments(val);
+    let writes_its_own = val.source().is_none() && val.is_filled_block_collection();
+
+    // Those below a commented `:` follow it. A copied sequence item has lines
+    // marked as below its bare dash, which is no place here.
+    comments.head.iter().filter(move |comment| {
+        !writes_its_own && !(comments.inline_before_value && comment.below_introducer)
     })
 }
 
@@ -1090,6 +1124,11 @@ struct RoundTripEmitter {
     /// without a `?`, and a value a caller writes into a line of its own. The
     /// line breaks a flow collection was loaded with are left out there.
     on_one_line: bool,
+    /// Where a plain text in a flow collection ended in the buffer whose last
+    /// line is a bare `---` or `...` in column 0. That is text only as long as
+    /// no blank and no line break follows it (see
+    /// [`settle_marker_line`](Self::settle_marker_line)).
+    marker_line_end: Option<usize>,
 }
 
 impl RoundTripEmitter {
@@ -1115,6 +1154,7 @@ impl RoundTripEmitter {
             kept_out_end: None,
             continuation_floor: 0,
             on_one_line: false,
+            marker_line_end: None,
         }
     }
 
@@ -1725,7 +1765,7 @@ impl RoundTripEmitter {
             self.emit_blank_lines_above(key.comments());
             self.emit_comments_above_key(key, comment_behind_key(key), indent);
             self.write_indent(indent);
-            self.emit_block_pair(key, val, indent, i == 0);
+            self.emit_block_pair(key, val, place_in_mapping(pairs, i), indent);
         }
     }
 
@@ -1741,7 +1781,7 @@ impl RoundTripEmitter {
                 self.emit_comments_above_key(key, comment_behind_key(key), indent);
                 self.write_indent(indent);
             }
-            self.emit_block_pair(key, val, indent, i == 0);
+            self.emit_block_pair(key, val, place_in_mapping(pairs, i), indent);
         }
     }
 
@@ -1753,9 +1793,9 @@ impl RoundTripEmitter {
     /// Taking the inline attempt back is safe: it only adds to the buffer. A
     /// key holding a comment or a block scalar, the parts that record what was
     /// written, already went explicit above.
-    fn emit_block_pair(&mut self, key: &YamlNode, val: &YamlNode, indent: usize, is_first: bool) {
-        if key_needs_explicit(key, is_first) {
-            self.emit_explicit_key_pair(key, val, indent);
+    fn emit_block_pair(&mut self, key: &YamlNode, val: &YamlNode, place: PairPlace, indent: usize) {
+        if key_needs_explicit(key, place.is_first) {
+            self.emit_explicit_key_pair(key, val, place, indent);
             return;
         }
 
@@ -1765,7 +1805,7 @@ impl RoundTripEmitter {
         self.on_one_line = outer;
         if self.key_too_long(key_start) {
             self.buf.truncate(key_start);
-            self.emit_explicit_key_pair(key, val, indent);
+            self.emit_explicit_key_pair(key, val, place, indent);
             return;
         }
 
@@ -1889,14 +1929,32 @@ impl RoundTripEmitter {
 
     /// Emit one mapping pair in explicit `?`/`:` block form, for a complex key
     /// that has no valid inline rendering (see [`key_needs_explicit`]).
-    fn emit_explicit_key_pair(&mut self, key: &YamlNode, val: &YamlNode, indent: usize) {
+    ///
+    /// An entry the source wrote without its `:` (`? key`) still has none, and
+    /// a comment its value holds goes behind the key then.
+    fn emit_explicit_key_pair(
+        &mut self,
+        key: &YamlNode,
+        val: &YamlNode,
+        place: PairPlace,
+        indent: usize,
+    ) {
         // A block mapping key goes straight back into `emit_block_mapping`,
         // past the other descent gateways, and keys nest as deep as the input
         // does. See [`crate::stack`].
-        crate::stack::guard(|| self.emit_explicit_key_pair_inner(key, val, indent))
+        crate::stack::guard(|| self.emit_explicit_key_pair_inner(key, val, place, indent))
     }
 
-    fn emit_explicit_key_pair_inner(&mut self, key: &YamlNode, val: &YamlNode, indent: usize) {
+    fn emit_explicit_key_pair_inner(
+        &mut self,
+        key: &YamlNode,
+        val: &YamlNode,
+        place: PairPlace,
+        indent: usize,
+    ) {
+        let without_colon = goes_without_value_indicator(key, val, place);
+        let comments_behind_key = without_colon.then(|| val.comments());
+
         // The cursor already sits at the key column (the caller wrote the
         // indentation or a `- ` dash). Emit `? <key>` then `: <value>`, with both
         // indicators at `indent` and the key/value blocks one configured step
@@ -1905,20 +1963,20 @@ impl RoundTripEmitter {
         if let Some(column) = self.column_behind_indicator(key, indent) {
             self.emit_collection_behind_indicator(key, indent, column);
         } else {
-            self.emit_key_behind_question_mark(key, indent);
+            self.emit_key_behind_question_mark(key, comments_behind_key, indent);
         }
+        if without_colon {
+            // A comment below goes with the next entry, whatever column it is
+            // in: a collection that is a key has none below its last entry.
+            self.reads_on = self.reads_on.and_then(ReadsOn::text_at_end);
+            self.emit_foot_left_behind(val, indent);
+            return;
+        }
+
         // The comments written between the key and the `:` are the value's head
         // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
-        // Only a block collection writes its head itself, above its first entry.
-        let comments = written_comments(val);
-        if val.source().is_some() || !val.is_filled_block_collection() {
-            // Those below a commented `:` follow it. A copied sequence item
-            // has lines marked as below its bare dash, which is no place here.
-            let below_colon =
-                |comment: &HeadComment| comments.inline_before_value && comment.below_introducer;
-            for comment in comments.head.iter().filter(|c| !below_colon(c)) {
-                self.emit_head_comment(comment, indent);
-            }
+        for comment in head_above_colon(val) {
+            self.emit_head_comment(comment, indent);
         }
         self.write_indent(indent);
         self.buf.push(b':');
@@ -1933,8 +1991,15 @@ impl RoundTripEmitter {
 
     /// Write the explicit key `key` behind its `?` at `indent`, the cursor
     /// just past that `?`: a block collection on the lines below, anything
-    /// else on its line.
-    fn emit_key_behind_question_mark(&mut self, key: &YamlNode, indent: usize) {
+    /// else on its line. `comments` are those of a value left out with its `:`,
+    /// of which the inline one ends the line of the key.
+    fn emit_key_behind_question_mark(
+        &mut self,
+        key: &YamlNode,
+        comments: Option<CommentsView<'_>>,
+        indent: usize,
+    ) {
+        let inline_comment = comments.filter(|comments| comments.inline.is_some());
         let child = indent + self.step();
         match &key.kind {
             YamlNodeKind::Mapping(m) if key.style == NodeStyle::Block && !m.is_empty() => {
@@ -1968,9 +2033,13 @@ impl RoundTripEmitter {
             // So does a tagged null built in code, which has no other form.
             _ if is_loaded_empty_key(key) || is_property_only_null(key) => {
                 self.emit_anchor_tag_compact(key, Some(indent + 1));
-                // The blanks behind its properties end the line of the `?`.
-                let blanks = key.blanks_behind_introducer();
-                self.buf.extend_from_slice(blanks.as_bytes());
+                if let Some(comments) = inline_comment {
+                    self.emit_inline_comment(comments);
+                } else {
+                    // The blanks behind its properties end the line of the `?`.
+                    let blanks = key.blanks_behind_introducer();
+                    self.buf.extend_from_slice(blanks.as_bytes());
+                }
                 self.buf.push(b'\n');
             }
             // A block scalar (literal/folded) key, plus any other inline content
@@ -1981,7 +2050,11 @@ impl RoundTripEmitter {
                 self.emit_anchor_tag(key, indent + 1);
                 self.continuation_floor = indent + 1;
                 self.emit_key(key, indent + self.step());
-                self.emit_blanks_behind_value(key.comments());
+                if let Some(comments) = inline_comment {
+                    self.emit_inline_comment(comments);
+                } else {
+                    self.emit_blanks_behind_value(key.comments());
+                }
                 self.end_line();
             }
         }
@@ -2013,7 +2086,7 @@ impl RoundTripEmitter {
             }),
             YamlNodeKind::Sequence(items) => items
                 .first()
-                .is_some_and(|item| self.has_head_above_dash(item)),
+                .is_some_and(|item| !self.head_above_dash(item).is_empty()),
             _ => false,
         };
         if holds_the_line_open || first_entry_has_comments {
@@ -2363,14 +2436,8 @@ impl RoundTripEmitter {
         let mut on_this_line = Some(item);
         while let Some(node) = on_this_line {
             let comments = written_comments(node);
-            // An empty item has nothing below its dash to hold comment lines
-            // there: read back, they would be the next entry's. Without a
-            // comment on the dash they go above it, with the rest.
-            let nothing_below_dash = !comments.inline_before_value
-                && node.source().is_none()
-                && self.is_empty_entry(node);
-            if comments.opens_below_introducer() && !nothing_below_dash {
-                for comment in comments.head_above_introducer() {
+            if self.keeps_head_below_dash(node) {
+                for comment in comments_above_open_dash(comments) {
                     self.emit_head_comment(comment, indent);
                 }
             } else {
@@ -2380,27 +2447,34 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Whether [`emit_head_above_dash`](Self::emit_head_above_dash) has
-    /// anything to write for `item`.
-    fn has_head_above_dash(&self, item: &YamlNode) -> bool {
+    /// The comments [`emit_head_above_dash`](Self::emit_head_above_dash)
+    /// writes for `item`.
+    fn head_above_dash<'n>(&self, item: &'n YamlNode) -> Vec<&'n HeadComment> {
+        let mut above = Vec::new();
         let mut on_this_line = Some(item);
         while let Some(node) = on_this_line {
             let comments = written_comments(node);
-            let nothing_below_dash = !comments.inline_before_value
-                && node.source().is_none()
-                && self.is_empty_entry(node);
-            let above = if comments.opens_below_introducer() && !nothing_below_dash {
-                comments.head_above_introducer().next().is_some()
+            if self.keeps_head_below_dash(node) {
+                above.extend(comments_above_open_dash(comments));
             } else {
-                !comments.head.is_empty()
-            };
-            if above {
-                return true;
+                above.extend(comments.head);
             }
             on_this_line = compact_first_item(node);
         }
 
-        false
+        above
+    }
+
+    /// Whether the comments `item` had below its dash stay there. An empty
+    /// item has nothing below its dash to hold comment lines there: read back,
+    /// they would be the next entry's. Without a comment on the dash they go
+    /// above it, with the rest.
+    fn keeps_head_below_dash(&self, item: &YamlNode) -> bool {
+        let comments = written_comments(item);
+        let nothing_below_dash =
+            !comments.inline_before_value && item.source().is_none() && self.is_empty_entry(item);
+
+        comments.opens_below_introducer() && !nothing_below_dash
     }
 
     /// The counterpart: emit the head comments an item carries *below* its dash,
@@ -2595,8 +2669,11 @@ impl RoundTripEmitter {
                 // cannot be rebuilt from its value. So does a plain or quoted
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
+                let before_colon = self.key_before_colon == Some(node as *const YamlNode);
                 if let Some(raw) = node.comments().raw {
-                    if replays_its_source(node, raw) && self.raw_replay_fits(raw, value, *style) {
+                    if replays_its_source(node, raw)
+                        && self.raw_replay_fits(raw, value, *style, before_colon)
+                    {
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
@@ -2605,8 +2682,7 @@ impl RoundTripEmitter {
                         if block {
                             self.replay_block_scalar(node, raw);
                         } else {
-                            let floor = self.continuation_floor;
-                            push_continuation_lines_at(&mut self.buf, raw, floor);
+                            self.replay_text_lines(node, raw);
                         }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
@@ -2637,7 +2713,6 @@ impl RoundTripEmitter {
                         self.emit_block_scalar(node, value, *style, indent, keeps_raw_breaks);
                     }
                     _ => {
-                        let before_colon = self.key_before_colon == Some(node as *const YamlNode);
                         self.emit_scalar(value, *style, before_colon, keeps_raw_breaks);
                         // A block scalar that got another style keeps the
                         // comment its header had behind it.
@@ -2657,6 +2732,44 @@ impl RoundTripEmitter {
             YamlNodeKind::Mapping(pairs) => {
                 self.emit_flow_mapping(node, pairs, indent);
             }
+        }
+    }
+
+    /// Write the plain or quoted scalar `node` as its source `raw`, with the
+    /// lines after its first where they continue it. In a flow collection and
+    /// behind a `?` they move along with what they are in (see
+    /// [`YamlNode::text_floor`]).
+    fn replay_text_lines(&mut self, node: &YamlNode, raw: &str) {
+        let moves_along = self.flow_depth > 0 || self.emitting_key;
+        let loaded_floor = node.text_floor().filter(|_| moves_along);
+
+        push_continuation_lines_at(&mut self.buf, raw, self.continuation_floor, loaded_floor);
+
+        let ends_in_marker_line = [b"\n---", b"\r---", b"\n...", b"\r..."]
+            .iter()
+            .any(|line| self.buf.ends_with(*line));
+        if ends_in_marker_line && self.flow_depth > 0 {
+            self.marker_line_end = Some(self.buf.len());
+        } else if ends_in_marker_line {
+            // Nothing but the end of its line can follow.
+            self.buf.insert(self.buf.len() - 3, b" ");
+        }
+    }
+
+    /// Move a last line of a text that is a bare `---` or `...` in column 0
+    /// (`[a`, `---]`) in by one column when what was written behind it makes
+    /// it a document marker: a blank or a line break. The source had neither,
+    /// but an edit, or a comment in the collection, can bring one. Called
+    /// wherever that is sure to be written: in front of the next key, value or
+    /// item, and behind the closing bracket.
+    fn settle_marker_line(&mut self) {
+        let Some(end) = self.marker_line_end.take() else {
+            return;
+        };
+
+        let next = self.buf.get(end);
+        if next.is_some_and(|next| matches!(next, b' ' | b'\t' | b'\n' | b'\r')) {
+            self.buf.insert(end - 3, b" ");
         }
     }
 
@@ -2698,14 +2811,14 @@ impl RoundTripEmitter {
     /// Whether a scalar's verbatim source can be replayed at the current output
     /// position. A multi-line plain or quoted scalar fits anywhere, with its
     /// continuation lines moved in where they have to be (see
-    /// [`push_continuation_lines_at`]), but never as a key: an implicit key
-    /// must stay on one line, and an explicit one is rebuilt from its value
-    /// rather than threading the key's position through here. The checks the plain arms of
+    /// [`push_continuation_lines_at`]), but not in a key that has to stay on
+    /// one line: an implicit key, other than a text in a flow mapping (see
+    /// [`emit_flow_key`](Self::emit_flow_key)). The checks the plain arms of
     /// [`emit_scalar`](Self::emit_scalar) make before writing a value verbatim
     /// apply to its source just the same: a leading BOM, flow-unsafe text
     /// inside a flow collection, and text that does not read back as plain
-    /// where it is written ([`plain_reads_back`], with the same column-0 rule;
-    /// never before a key's `:` here, since keys are not replayed). Two of its
+    /// where it is written ([`plain_reads_back`], with the same column-0 rule).
+    /// `before_colon` says it is a key with its `:` right behind it. Two of its
     /// arms have no counterpart: a line break in the value is what the
     /// replayed source lines hold, and the dump width only shapes synthetic
     /// nodes, which have no source to replay. A quoted scalar's quotes protect
@@ -2728,7 +2841,13 @@ impl RoundTripEmitter {
     /// it from the line start just as spaces do. This is about the source's
     /// line layout, not the value: `x\n  ?` folds to "x ?", which reads back
     /// fine on one line, so [`plain_reads_back`] does not cover it.
-    fn raw_replay_fits(&self, raw: &str, value: &str, style: ScalarStyle) -> bool {
+    fn raw_replay_fits(
+        &self,
+        raw: &str,
+        value: &str,
+        style: ScalarStyle,
+        before_colon: bool,
+    ) -> bool {
         match style {
             ScalarStyle::Literal | ScalarStyle::Folded if self.flow_depth > 0 => false,
             ScalarStyle::Literal | ScalarStyle::Folded
@@ -2745,9 +2864,10 @@ impl RoundTripEmitter {
                         .map(|reread| reread.is_some_and(|reread| reread == value)),
                 ),
             },
-            // A key without a `?` is on one line, and so is its source when
-            // it is kept for the escapes it writes (`"\u00C4": 1`).
+            // A source on one line, kept for the escapes it writes
+            // (`"\u00C4": 1`), fits in any key.
             _ if self.emitting_key
+                && self.on_one_line
                 && (raw.contains(['\n', '\r'])
                     || crate::emit_util::contains_yaml_11_line_break(raw)) =>
             {
@@ -2755,7 +2875,9 @@ impl RoundTripEmitter {
             }
             ScalarStyle::Plain if value.starts_with('\u{feff}') => false,
             ScalarStyle::Plain if self.flow_depth > 0 && plain_unsafe_in_flow(value) => false,
-            ScalarStyle::Plain if !plain_reads_back(value, false, self.at_line_start()) => false,
+            ScalarStyle::Plain if !plain_reads_back(value, before_colon, self.at_line_start()) => {
+                false
+            }
             ScalarStyle::Plain
                 if raw.rsplit(['\n', '\r']).next().is_some_and(|last| {
                     matches!(last.trim_start_matches([' ', '\t']), "?" | "-" | ":")
@@ -3148,6 +3270,7 @@ impl RoundTripEmitter {
         self.flow_depth -= 1;
         self.emit_flow_end(node, !items.is_empty());
         self.buf.push(b']');
+        self.settle_marker_line();
     }
 
     /// Write the flow mapping `node`, which holds `pairs`, as
@@ -3179,13 +3302,14 @@ impl RoundTripEmitter {
         self.flow_depth -= 1;
         self.emit_flow_end(node, !pairs.is_empty());
         self.buf.push(b'}');
+        self.settle_marker_line();
     }
 
     /// Write `key: value` in a flow collection, with the blanks its source had
     /// around the `:`.
     fn emit_flow_pair(&mut self, key: &YamlNode, value: &YamlNode, braces: Braces, indent: usize) {
         if goes_without_colon(key, value, braces) {
-            self.emit_flow_key(key, None, indent);
+            self.emit_flow_key(key, None, braces, indent);
             return;
         }
 
@@ -3198,7 +3322,7 @@ impl RoundTripEmitter {
         } else {
             self.fitting(before_colon, "")
         };
-        self.emit_flow_key(key, Some(before_colon), indent);
+        self.emit_flow_key(key, Some(before_colon), braces, indent);
 
         let behind_colon = match value.blanks_behind_indicator() {
             Some("") if !can_touch_colon(key, value) => FLOW_SPACE,
@@ -3213,6 +3337,7 @@ impl RoundTripEmitter {
     /// One an include directive resolved to is written as that directive, as
     /// in a block position: its content lives in the file the directive reads.
     fn emit_flow_node(&mut self, node: &YamlNode, indent: usize) {
+        self.settle_marker_line();
         if let Some(source) = node.source() {
             self.emit_directive(node, source);
             return;
@@ -3242,9 +3367,20 @@ impl RoundTripEmitter {
     /// that holds comments: those spread it over lines, and other parsers
     /// take an implicit key on one line only.
     ///
+    /// A text the source has over several lines keeps them in a flow mapping
+    /// all the same. Only the pair without braces (`[a: 1]`) has to start with
+    /// its key on one line.
+    ///
     /// `before_colon` are the blanks to write in front of the `:`, `None` for
     /// a key that goes without one (`{a, b}`).
-    fn emit_flow_key(&mut self, key: &YamlNode, before_colon: Option<&str>, indent: usize) {
+    fn emit_flow_key(
+        &mut self,
+        key: &YamlNode,
+        before_colon: Option<&str>,
+        braces: Braces,
+        indent: usize,
+    ) {
+        self.settle_marker_line();
         let explicit = key.explicit_key || flow_holds_comments(key);
         if explicit {
             self.buf.push(b'?');
@@ -3259,9 +3395,12 @@ impl RoundTripEmitter {
             }
         }
 
-        // Other parsers take a key without a `?` on one line only.
+        // Other parsers take a key without a `?` on one line only, so nothing
+        // but the lines the text itself has in the source goes over more.
+        let keeps_lines =
+            explicit || (braces == Braces::Written && self.keeps_key_lines(key, before_colon));
         let outer = self.on_one_line;
-        self.on_one_line |= !explicit;
+        self.on_one_line |= !keeps_lines;
         let key_start = self.buf.len();
         match before_colon {
             Some(before_colon) => self.emit_inline_key(key, before_colon, indent),
@@ -3285,6 +3424,38 @@ impl RoundTripEmitter {
         if !explicit && before_colon.is_some() && self.key_too_long(key_start) {
             self.buf.insert(key_start, b"? ");
         }
+    }
+
+    /// Whether the flow mapping key `key` is a text that is written as its
+    /// source, which is over several lines. `before_colon` is `None` for a key
+    /// that goes without a `:`.
+    fn keeps_key_lines(&self, key: &YamlNode, before_colon: Option<&str>) -> bool {
+        let YamlNodeKind::Scalar(value, style) = &key.kind else {
+            return false;
+        };
+        let Some(raw) = key.comments().raw else {
+            return false;
+        };
+        if !raw.contains(['\n', '\r']) || !replays_its_source(key, raw) {
+            return false;
+        }
+
+        // The scanner does not take a plain key over lines as one when it has
+        // an anchor or a tag (`{&a b`, `c: 1}`).
+        let has_properties = key.anchor().is_some() || key.tag().is_some();
+        if has_properties && before_colon.is_some() && *style == ScalarStyle::Plain {
+            return false;
+        }
+
+        // Behind an anchor or a tag on a line of its own it can start a line.
+        let can_open_line = self.continuation_floor == 0
+            && key
+                .properties_text()
+                .is_some_and(|properties| properties.contains('\n'));
+        let reads_back = *style != ScalarStyle::Plain
+            || plain_reads_back(value, true, can_open_line || self.at_line_start());
+
+        reads_back && self.raw_replay_fits(raw, value, *style, true)
     }
 
     /// A flow sequence that holds comments, one item per line so each comment
@@ -3327,6 +3498,7 @@ impl RoundTripEmitter {
         self.flow_depth -= 1;
         self.write_indent(indent);
         self.buf.push(b']');
+        self.settle_marker_line();
     }
 
     /// A flow mapping that holds comments, one entry per line, with those in
@@ -3349,6 +3521,7 @@ impl RoundTripEmitter {
         self.flow_depth -= 1;
         self.write_indent(indent);
         self.buf.push(b'}');
+        self.settle_marker_line();
     }
 
     /// Emit the comments of `key` as lines above its entry, at `indent`.
@@ -3408,9 +3581,9 @@ impl RoundTripEmitter {
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
         if goes_without_colon(key, value, braces) {
-            self.emit_flow_key(key, None, indent);
+            self.emit_flow_key(key, None, braces, indent);
         } else {
-            self.emit_flow_key(key, Some(""), indent);
+            self.emit_flow_key(key, Some(""), braces, indent);
 
             // A last value left out writes nothing, so its comment's padding
             // follows the `:` directly (`a: # note`); otherwise a space
@@ -5335,6 +5508,64 @@ fn goes_without_colon(key: &YamlNode, value: &YamlNode, braces: Braces) -> bool 
     (key.explicit_key || !writes_nothing) && !reads_only_before_colon(key, false)
 }
 
+/// Where an entry of a block mapping stands, as far as it decides how the
+/// entry is written.
+#[derive(Clone, Copy)]
+struct PairPlace {
+    /// Whether it opens its mapping.
+    is_first: bool,
+    /// Whether the entry below it can start with its `:`, for a key left empty
+    /// (`: value`). Below a `? key` without a `:` of its own, that one would
+    /// be read as the `:` of that key.
+    colon_below: bool,
+}
+
+/// The place of the entry at `index` of the block mapping that holds `pairs`.
+fn place_in_mapping(pairs: &[(YamlNode, YamlNode)], index: usize) -> PairPlace {
+    let colon_below = pairs.get(index + 1).is_some_and(|(key, _)| {
+        !key.explicit_key
+            && is_loaded_empty_key(key)
+            && key.anchor().is_none()
+            && key.tag().is_none()
+    });
+
+    PairPlace {
+        is_first: index == 0,
+        colon_below,
+    }
+}
+
+/// Whether the block mapping entry of `key` and `value` is written as its key
+/// alone, as its source had it (`? key`). The value has to be the one left out
+/// there still, with nothing that only has a place on or above a `:`.
+fn goes_without_value_indicator(key: &YamlNode, value: &YamlNode, place: PairPlace) -> bool {
+    let value_left_out = key.explicit_key
+        && value.colon_left_out()
+        && value.source().is_none()
+        && is_loaded_empty(value);
+    if !value_left_out || place.colon_below || !value.comments().head.is_empty() {
+        return false;
+    }
+
+    // Behind the text of a block scalar or a block collection there is no
+    // place for a comment.
+    let can_end_in_comment = !key.is_filled_block_collection()
+        && !matches!(
+            key.kind,
+            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+        );
+    value.comments().inline.is_none() || (can_end_in_comment && !gained_comment(value))
+}
+
+/// Whether `value` was loaded without an inline comment, and an edit set one.
+fn gained_comment(value: &YamlNode) -> bool {
+    let Some(SourcePlace::Retouched { comments, .. }) = value.source_place() else {
+        return false;
+    };
+
+    comments.inline.is_none() && value.comments().inline.is_some()
+}
+
 /// Whether `value` was loaded without an anchor and without a tag, and an edit
 /// set one on it. Written into the source, that one gets a blank in front of it
 /// behind any `:` (`{"a":1}` to `{"a": &x 1}`), so a rebuild writes it as well.
@@ -5453,29 +5684,53 @@ fn is_loaded_empty_key(key: &YamlNode) -> bool {
 /// distance to each other. The blanks a line starts with are no part of the
 /// value.
 ///
+/// With a `loaded_floor`, the floor the source had where it was loaded, the
+/// lines keep their distance to the floor instead, so they move out as well.
+/// Not where that puts a `---` or `...` in column 0, which is a document marker
+/// there. Further in it is text.
+///
 /// Blank lines, with or without tabs on them, need no indentation and stay as
-/// they are. A line at column 0 cannot be a `---` or
-/// `...` document marker, as the source could not have held one there.
-fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
+/// they are. A line that was at column 0 already is no such marker, as the
+/// source could not have held one there.
+fn push_continuation_lines_at(
+    output: &mut Output,
+    raw: &str,
+    floor: usize,
+    loaded_floor: Option<usize>,
+) {
     let is_blank = |line: &str| line.trim_matches([' ', '\t', '\n', '\r']).is_empty();
     let indentation = |line: &str| line.bytes().take_while(|&byte| byte == b' ').count();
-    let lowest = raw
-        .split(['\n', '\r'])
-        .skip(1)
-        .filter(|line| !is_blank(line))
-        .map(indentation)
-        .min();
-    let missing = lowest.map_or(0, |lowest| floor.saturating_sub(lowest));
-    if missing == 0 {
+    let continuation_lines = || {
+        raw.split(['\n', '\r'])
+            .skip(1)
+            .filter(|line| !is_blank(line))
+    };
+    let Some(lowest) = continuation_lines().map(indentation).min() else {
+        output.push_str(raw);
+        return;
+    };
+
+    let distance = loaded_floor.and_then(|loaded_floor| lowest.checked_sub(loaded_floor));
+    let target = distance.map_or(lowest.max(floor), |distance| floor + distance);
+    let opens_marker = |line: &str| {
+        let text = line.trim_start_matches(' ');
+        text.starts_with("---") || text.starts_with("...")
+    };
+    let stays = target == 0 && continuation_lines().any(opens_marker);
+    if target == lowest || stays {
         output.push_str(raw);
         return;
     }
 
+    let missing = target.saturating_sub(lowest);
+    let surplus = lowest.saturating_sub(target);
     for (index, line) in raw.split_inclusive(['\n', '\r']).enumerate() {
-        if index > 0 && !is_blank(line) {
+        if index == 0 || is_blank(line) {
+            output.push_str(line);
+        } else {
             output.push_spaces(missing);
+            output.push_str(&line[surplus..]);
         }
-        output.push_str(line);
     }
 }
 
@@ -6062,6 +6317,9 @@ mod tests {
             "b: \"x\\\n  y\"\n",
             "b: # note\n  x\n\n  y\n",
             "text\n\nmore\n",
+            // A key behind a `?`, and one of a flow mapping.
+            "? x\n\n  y\n: v\n",
+            "{x\n\n  y: v}\n",
         ] {
             assert_eq!(reemit(src), src);
         }
@@ -6084,15 +6342,13 @@ mod tests {
         );
     }
 
-    /// Where the scalar is a key, or its lines would read otherwise, the
-    /// source is not replayed. A value holding a line break is then
+    /// Where the scalar is a key that has to stay on one line, or its lines
+    /// would read otherwise, the source is not replayed. A value holding a line break is then
     /// double-quoted, which keeps it on one line.
     #[test]
     fn multiline_flow_scalars_rebuild_where_their_source_does_not_fit() {
-        // Keys are rebuilt from their value: an implicit key must stay on one
-        // line, so the replay is never tried there.
-        assert_eq!(reemit("? x\n\n  y\n: v\n"), "? \"x\\ny\"\n: v\n");
-        assert_eq!(reemit("{x\n\n  y: v}\n"), "{\"x\\ny\": v}\n");
+        // A pair without braces starts with its key on one line.
+        assert_eq!(reemit("['x\n\n  y': v]\n"), "[\"x\\ny\": v]\n");
 
         // A last line holding a lone `?` was closed by a `,` in the source; the
         // commented layout below puts a line break after it instead, which
@@ -6494,7 +6750,7 @@ mod tests {
 
         let at = |raw, floor| {
             let mut output = Output::default();
-            push_continuation_lines_at(&mut output, raw, floor);
+            push_continuation_lines_at(&mut output, raw, floor, None);
             String::from_utf8(output.into_bytes().unwrap()).unwrap()
         };
         assert_eq!(at("x\n\n  y", 1), "x\n\n  y");
@@ -6507,6 +6763,27 @@ mod tests {
         assert_eq!(at("x\n \t\n y", 2), "x\n \t\n  y");
         assert_eq!(at("x\ny", 0), "x\ny");
         assert_eq!(at("x", 4), "x");
+    }
+
+    /// With the floor they were loaded at, continuation lines keep their
+    /// distance to it both ways, other than onto a document marker.
+    #[test]
+    fn continuation_lines_keep_their_distance_to_the_floor() {
+        use super::{push_continuation_lines_at, Output};
+
+        let moved = |raw, floor, loaded_floor| {
+            let mut output = Output::default();
+            push_continuation_lines_at(&mut output, raw, floor, Some(loaded_floor));
+            String::from_utf8(output.into_bytes().unwrap()).unwrap()
+        };
+        assert_eq!(moved("x\n\n  y", 3, 1), "x\n\n    y");
+        assert_eq!(moved("x\n \n    y\n   z", 1, 3), "x\n \n  y\n z");
+        assert_eq!(moved("x\r\n   y", 0, 2), "x\r\n y");
+        assert_eq!(moved("x\n  y", 2, 2), "x\n  y");
+        assert_eq!(moved("'x\n  ---'", 0, 2), "'x\n  ---'");
+        assert_eq!(moved("'x\n   ---'", 0, 2), "'x\n ---'");
+        // Loaded left of the floor, which only a lenient load takes.
+        assert_eq!(moved("x\ny", 3, 2), "x\n   y");
     }
 
     /// A node written as its tag or anchor alone, with no content, re-emits
@@ -6629,29 +6906,23 @@ mod tests {
         assert_eq!(doc(NullStyle::Null), "null: v\n");
     }
 
-    /// Where a key's source form would not read back, the re-emit switches to
-    /// one that does and keeps the data.
+    /// A key next to a value left out, or at the end of the input, keeps its
+    /// source form, which reads back as it did.
     #[test]
-    fn keys_whose_source_form_does_not_reload_are_rewritten() {
-        for (input, expected) in [
-            // An explicit key before an anchored key: the `:` the source left
-            // out keeps the anchor off the explicit key.
-            ("?\n&a : 1\n", "?\n:\n&a : 1\n"),
-            ("a: 1\n? b\n&x c: 3\n", "a: 1\n? b\n:\n&x c: 3\n"),
+    fn keys_without_a_value_keep_their_source_form() {
+        for input in [
+            // An anchored key below an explicit key whose `:` is left out: the
+            // anchor is not one on a value of the explicit key.
+            "?\n&a : 1\n",
+            "a: 1\n? b\n&x c: 3\n",
             // The comment after a flow key's `:` trails the empty value, not
             // the entry inside the key, so the key stays on one line.
-            ("[Y]:\t#\n", "[Y]:\t#\n"),
-            ("{a}: #\n", "{a}: #\n"),
-            // A keep-chomped block scalar that ended the input, now followed by
-            // the explicit key's `:`.
-            ("? |+\n x", "? |-\n  x\n:\n"),
+            "[Y]:\t#\n",
+            "{a}: #\n",
+            // A keep-chomped block scalar that ended the input, and still does.
+            "? |+\n x",
         ] {
-            let out = reemit(input);
-            assert_eq!(out, expected, "{input:?}");
-            assert!(
-                same_value(input, &out),
-                "data changed for {input:?}: {out:?}"
-            );
+            assert_eq!(reemit(input), input);
         }
     }
 

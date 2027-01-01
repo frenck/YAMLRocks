@@ -2527,6 +2527,82 @@ def test_a_flow_list_item_is_written_between_the_commas(
 
 
 @pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"? k\n# c1\n: v # c2\nz: {?  x: 1}\n",
+            lambda doc: doc.__setitem__("k", "w"),
+            b"? k\n# c1\n: w # c2\nz: {?  x: 1}\n",
+            id="above-the-colon-of-an-explicit-key",
+        ),
+        pytest.param(
+            b"l:\n# c1\n- &a v # c2\nz: {?  x: 1}\n",
+            lambda doc: doc["l"].__setitem__(0, [1]),
+            b"l:\n# c1\n- &a # c2\n  - 1\nz: {?  x: 1}\n",
+            id="above-the-dash-of-an-item",
+        ),
+        pytest.param(
+            b"s: [1, # c1\n  2,\n  # gone\n  3] # c2\nz: {?  x: 1}\n",
+            lambda doc: doc["s"].pop(2),
+            b"s: [1, # c1\n  2] # c2\nz: {?  x: 1}\n",
+            id="last-flow-item-with-the-comment-above-it",
+        ),
+        pytest.param(
+            b"s: [1, 2] # c1\nz: {?  x: 1}\n",
+            lambda doc: (
+                setattr(doc.node["s"][0], "comment_before", "new"),
+                doc["s"].pop(0),
+            ),
+            b"s: [2] # c1\nz: {?  x: 1}\n",
+            id="flow-item-with-a-comment-the-file-never-had",
+        ),
+    ],
+)
+def test_an_edit_next_to_comments_that_stay_is_local(
+    source: bytes, edit: Callable[[Any], Any], expected: bytes
+) -> None:
+    """Comments that stay where they are do not make an edit rewrite the file."""
+    doc = edits.load(source)
+    edit(doc)
+    output = doc.to_yaml()
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict()
+    assert "c1" not in repr(doc.to_dict())
+
+    rebuilt = reemit.emit_from_tree(doc)
+    for comment in (b"# c1", b"# c2"):
+        assert output.count(comment) == rebuilt.count(comment) == source.count(comment)
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  # c2\n  1,\n  # c3\n  2\n  ]\n",
+            lambda doc: doc["k"].pop(0),
+            b"k: [ # c1\n  # c2\n  # c3\n  2\n  ]\n",
+            id="an-item-to-a-line",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1, 2]\n",
+            lambda doc: doc["k"].pop(0),
+            b"k: [ # c1\n  2]\n",
+            id="items-that-share-a-line",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_list_stay(
+    source: bytes, edit: Callable[[Any], Any], expected: bytes
+) -> None:
+    """Deleting the first item leaves the comments that open the list in place."""
+    doc = edits.load(source)
+    edit(doc)
+    output = doc.to_yaml()
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict() == {"k": [2]}
+
+
+@pytest.mark.parametrize(
     ("source", "expected"),
     [
         pytest.param(b"[a, b]\n", b"[c, a, b, d]\n", id="on-one-line"),

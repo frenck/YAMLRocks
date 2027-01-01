@@ -1309,12 +1309,36 @@ fn opening_blank_lines(
             if ends_in_comment(marker.line, context) {
                 return BlankRun::default();
             }
-            marker.line + 1
+            marker.line + 1 + property_lines_behind_marker(root, marker.line)
         }
         None if extent.opens_stream => 0,
         None => return BlankRun::default(),
     };
     blank_run_from(first_line, root.span.line, context, state)
+}
+
+/// How many lines below the `---` on `marker_line` the anchor and tag of the
+/// block collection `root` go on for, when they start behind that `---`:
+///
+/// ```yaml
+/// --- &a
+///
+/// !t
+/// key: value
+/// ```
+///
+/// The blank lines between them are in [`YamlNode::properties_text`], so the
+/// document opens below the last of the two.
+fn property_lines_behind_marker(root: &YamlNode, marker_line: u32) -> u32 {
+    let Some(text) = root.properties_text() else {
+        return 0;
+    };
+    let starts_behind_marker = first_line_of(root, root.span.line) == marker_line;
+    if !root.is_filled_block_collection() || !starts_behind_marker {
+        return 0;
+    }
+
+    count_line_breaks(text)
 }
 
 /// Whether the document root `node` is an anchor or a tag without content.

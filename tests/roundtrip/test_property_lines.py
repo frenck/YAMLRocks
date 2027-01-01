@@ -80,6 +80,12 @@ def test_a_rebuild_keeps_an_anchor_and_a_tag_on_two_lines(source: bytes) -> None
         pytest.param(b"--- &a\n!t v\n", id="behind-a-marker"),
         pytest.param(b"--- &a  \n!t\nx: y\n", id="behind-a-marker-above-a-mapping"),
         pytest.param(b"--- &a\n!t\n", id="behind-a-marker-without-a-value"),
+        pytest.param(
+            b"--- &a\n\n!t\nx: y\n", id="a-blank-line-between-them-behind-a-marker"
+        ),
+        pytest.param(
+            b"--- !t\n\n\n&a\n\n- x\n", id="blank-lines-between-and-below-them"
+        ),
         pytest.param(b"--- &a\n  v\n", id="value-in-its-column-below-a-marker"),
         pytest.param(b"!t\n|\n  text\n", id="above-a-literal-text"),
     ],

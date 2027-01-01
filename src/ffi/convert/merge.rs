@@ -22,6 +22,7 @@ use pyo3::types::list::BoundListIterator;
 use pyo3::types::{PyDict, PyList};
 
 use super::encode::with_dict_locked;
+use super::ordered_dict::in_its_own_order;
 use crate::merge_plan::{MergeSource, MergeTree, SourceOf};
 
 /// A mapping merged into the `dict` it becomes, which is all the storage the
@@ -50,6 +51,8 @@ impl<'py> MergeTree for DictTree<'py> {
 
         let value = match value.cast_into::<PyDict>() {
             Ok(dict) => {
+                let dict = in_its_own_order(dict)?;
+
                 // Locked, so the size is the one the iterator starts from.
                 let (size, entries) = with_dict_locked(&dict, || (dict.len(), dict.iter()));
 

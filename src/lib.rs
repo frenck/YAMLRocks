@@ -1292,14 +1292,17 @@ use pyo3::prelude::*;
 // Safe to run without the GIL on free-threaded (nogil) CPython builds: state
 // lives in per-instance pyclasses guarded by PyO3. The only module-wide state
 // is an atomic temp-file counter and a few write-once caches of Python classes
-// (the numpy types and the annotated scalar classes), each filled race-free and
-// never changed after.
+// (the numpy types, `OrderedDict` and the annotated scalar classes), each
+// filled race-free and never changed after.
 #[pymodule(gil_used = false)]
 fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The datetime C API is imported on its first use, which runs Python code.
     // That use can be a timestamp nested too deep for it (see
     // `stack::on_grown_segment`), so do it now.
     pyo3::types::PyTzInfo::utc(m.py())?;
+
+    // The same goes for an `OrderedDict`, which is told by its type.
+    ffi::convert::ordered_dict_type(m.py())?;
 
     m.add_function(wrap_pyfunction!(ffi::loads, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::loads_all, m)?)?;

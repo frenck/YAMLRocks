@@ -965,7 +965,7 @@ def test_a_text_that_becomes_a_document_keeps_its_lines():
     origin = yamlrocks.loads(b"src: >-\n  one\n  two\n", option=RT)
     stream = yamlrocks.loads(b"--- 1\n--- 2\n", option=RT)
     stream[0] = origin.node["src"]
-    assert stream.to_yaml() == b"---\n>-\n  one\n  two\n--- 2\n"
+    assert stream.to_yaml() == b"--- >-\n  one\n  two\n--- 2\n"
 
 
 def test_lists_that_hold_each_other_twice_are_looked_into_once():

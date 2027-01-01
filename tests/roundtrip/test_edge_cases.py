@@ -2042,6 +2042,7 @@ def test_includes_keep_the_blanks_on_blank_lines(tmp_path: pathlib.Path) -> None
         pytest.param("a: 1\n# c\n\n---\nb: 2\n", id="below-a-comment"),
         pytest.param("a: 1\n\n# c\n---\nb: 2\n", id="above-a-comment"),
         pytest.param("\n# c\n\n---\n\na: 1\n", id="around-a-comment-at-the-start"),
+        pytest.param("--- # c\n\na: 1\n", id="below-a-commented-marker"),
         # Below a block scalar, whose text has the blank lines.
         pytest.param("a: |\n  x\n\n---\nb: 2\n", id="below-a-clipped-scalar"),
         pytest.param("a: |-\n  x\n\n\n---\nb: 2\n", id="below-a-stripped-scalar"),
@@ -2058,21 +2059,10 @@ def test_a_rebuild_keeps_the_blank_lines_at_the_edges_of_a_document(
     assert reemit.emit_from_tree(doc) == source
 
 
-@pytest.mark.parametrize(
-    ("src", "expected"),
-    [
-        pytest.param(
-            "--- # c\n\na: 1\n", "---\n# c\n\na: 1\n", id="below-a-commented-marker"
-        ),
-        pytest.param(
-            "%YAML 1.2\n\n---\na: 1\n", "%YAML 1.2\n---\na: 1\n", id="below-a-directive"
-        ),
-    ],
-)
-def test_the_blank_lines_a_rebuild_does_not_keep(src: str, expected: str) -> None:
-    """Next to a directive or a comment that moves, a blank line is not written anywhere else."""
-    doc = yamlrocks.loads(src.encode(), option=RT)
-    assert reemit.emit_from_tree(doc) == expected.encode()
+def test_a_rebuild_does_not_keep_the_blank_lines_below_a_directive() -> None:
+    """A blank line below a directive is not written anywhere else either."""
+    doc = yamlrocks.loads(b"%YAML 1.2\n\n---\na: 1\n", option=RT)
+    assert reemit.emit_from_tree(doc) == b"%YAML 1.2\n---\na: 1\n"
 
 
 #: Edits to a mapping, each with what is left of `a: 1`, a blank line and `b: 2`.

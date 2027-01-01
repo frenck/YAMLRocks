@@ -48,6 +48,7 @@ LAYOUTS = [
     pytest.param(b"---\n|\nt\n... # c\n# d\n", id="below-an-unindented-root-scalar"),
     # Between documents.
     pytest.param(b"---\na: 1\n...\n---\nb: 2\n...\n", id="every-document"),
+    pytest.param(b"--- a\n...\n--- b\n...\n", id="content-behind-the-start"),
     pytest.param(b"a: 1\n...\nb: 2\n", id="no-start-marker"),
     pytest.param(b"a: 1\n\n...\nb:\n  x: 1\n", id="blank-line-no-start-marker"),
     pytest.param(b"a: 1\n...\n\n  # c\n\nb: 2\n", id="comment-no-start-marker"),
@@ -71,18 +72,11 @@ def test_a_rebuild_keeps_the_end_marker(source: bytes, line_break: bytes) -> Non
     assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == source
 
 
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
-        pytest.param(b"a: 1\n...\n...\n", b"a: 1\n...\n", id="repeated"),
-        pytest.param(b"--- a\n...\n", b"---\na\n...\n", id="content-behind-the-start"),
-    ],
-)
-def test_what_a_rebuild_normalizes_around_an_end_marker(
-    source: bytes, expected: bytes
-) -> None:
-    """A second `...` in a row goes, and content on the line of a `---` moves below it."""
-    assert reemit.emit_from_tree(yamlrocks.loads(source, option=RT)) == expected
+def test_a_rebuild_keeps_the_first_of_two_end_markers() -> None:
+    """A second `...` in a row goes."""
+    doc = yamlrocks.loads(b"a: 1\n...\n...\n", option=RT)
+
+    assert reemit.emit_from_tree(doc) == b"a: 1\n...\n"
 
 
 @pytest.mark.parametrize(

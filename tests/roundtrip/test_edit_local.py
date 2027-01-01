@@ -4113,9 +4113,9 @@ def test_a_literal_block_without_a_final_line_break_keeps_its_end() -> None:
 @pytest.mark.parametrize(
     ("source", "value", "expected"),
     [
-        pytest.param(b"--- a\n--- b\n", TEXT, b"---\n|\n  x\n  y\n--- b\n", id="text"),
+        pytest.param(b"--- a\n--- b\n", TEXT, b"--- |\n  x\n  y\n--- b\n", id="text"),
         pytest.param(
-            b"--- |\n  a\n--- b\n", "one", b"---\n|-\n  one\n--- b\n", id="over-a-block"
+            b"--- |\n  a\n--- b\n", "one", b"--- |-\n  one\n--- b\n", id="over-a-block"
         ),
     ],
 )

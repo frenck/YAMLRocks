@@ -159,7 +159,7 @@ def at(doc, path):
             id="below-its-key",
         ),
         pytest.param('{"a": [1, null]}\n', (), '"a":\n- 1\n- null\n', id="json"),
-        pytest.param("--- !t &x [1]\n", (), "---\n!t &x\n- 1\n", id="root-properties"),
+        pytest.param("--- !t &x [1]\n", (), "--- !t &x\n- 1\n", id="root-properties"),
     ],
 )
 def test_a_flow_collection_is_written_in_block_style(source, path, expected):

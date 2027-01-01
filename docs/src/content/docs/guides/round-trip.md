@@ -1769,8 +1769,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   behind the `:` or `-` (`key:<tab>value`), in front of a comment (`1<tab># note`),
   and behind the spaces a value below its key starts its line with. Each comes
   back in the exact mix of tabs and spaces it was written in, until you replace
-  the value, set another comment, or copy it elsewhere: a rebuild writes as many
-  spaces there.
+  the value, set another comment, or copy it elsewhere: a rebuild writes spaces
+  there.
 - The blanks in front of a document that is a single value (`  [1, 2]`), until you
   replace that value.
 - The column of a value on the line below its key or dash (`key:`, then the

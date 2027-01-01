@@ -346,3 +346,28 @@ def test_a_tab_in_front_of_a_comment_line_is_not_kept(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+def test_a_copy_of_an_alias_behind_a_tab_has_a_space_in_front_of_its_comment() -> None:
+    """A copy that writes an alias out has spaces in front of the comment, like any other copy."""
+    source = b"base: &x 1\nsrc:\n  k: *x\t# c\n---\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc[1]["t"] = doc[0].node["src"]
+
+    assert reemit.emit_both_ways(doc) == source + b"t:\n  k: 1 # c\n"
+
+
+def test_a_copy_of_an_include_behind_a_tab_has_a_space_in_front_of_its_comment(
+    tmp_path: Any,
+) -> None:
+    """A copied include directive has spaces in front of its comment, and the original keeps its tab."""
+    (tmp_path / "part.yaml").write_bytes(b"x: 1\n")
+    main = tmp_path / "main.yaml"
+    main.write_bytes(b"a: !include part.yaml\t# c\nz: 1\n")
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+
+    doc["t"] = doc.node["a"]
+
+    expected = b"a: !include part.yaml\t# c\nz: 1\nt: !include part.yaml # c\n"
+    assert reemit.emit_both_ways(doc) == expected

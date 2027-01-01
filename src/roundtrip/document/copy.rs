@@ -970,7 +970,7 @@ impl Copier<'_, '_, '_> {
         }
         drop(dropped);
 
-        let mut around = alias.to_comments();
+        let mut around = alias.to_comments_of_copy();
         let is_filled = copy.is_filled_block_collection();
         change_place_comments(&mut copy, |comments| {
             let mut inside = std::mem::take(&mut comments.head);
@@ -1174,6 +1174,8 @@ impl Copier<'_, '_, '_> {
         let mut copy = node.clone().with_fresh_serial();
         copy.set_anchor(None);
         copy.set_source_place(None);
+        // A copy has spaces in front of its comment, as any other has.
+        copy.set_blanks_before_inline(Box::default());
         copy.set_document_text(None);
         copy.set_directives(Box::default());
         copy.set_empty_documents(None);

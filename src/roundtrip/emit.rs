@@ -10,10 +10,10 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::ast::{
-    BlankRun, Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentEnd,
-    DocumentLayout, DocumentText, EmptyDocument, FlowGap, FootComment, HeadComment, IncludeSource,
-    IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace,
-    YamlNode, YamlNodeKind, FLOW_SPACE,
+    BehindMarker, BlankRun, Comments, CommentsView, DirectoryChange, DirectoryForm,
+    DirectoryMember, DocumentEnd, DocumentLayout, DocumentText, EmptyDocument, FlowGap,
+    FootComment, HeadComment, IncludeSource, IncludedDirectory, IncludedStream, MarkerLinePart,
+    MemberDocument, NodeStyle, SecretOrigin, SourcePlace, YamlNode, YamlNodeKind, FLOW_SPACE,
 };
 use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
@@ -1314,20 +1314,20 @@ impl RoundTripEmitter {
             self.buf.extend_from_slice(directive.as_bytes());
             self.buf.push(b'\n');
         }
+        let marker_line = marker_line(node);
         if node.explicit_start {
             self.buf.extend_from_slice(b"---");
-            // A value an include directive resolved to has those of its file.
-            if node.source().is_none() {
-                let blanks = node.blanks_behind_start_marker();
-                self.buf.extend_from_slice(blanks.as_bytes());
-            }
-            self.buf.push(b'\n');
+            self.emit_behind_start_marker(node, marker_line.as_ref());
         }
-        if let Some(spacing) = node.document_spacing() {
+        // Content on the line of the `---` has nothing above it.
+        let holds_content = marker_line.as_ref().is_some_and(|line| line.content);
+        if let Some(spacing) = node.document_spacing().filter(|_| !holds_content) {
             self.emit_blank_run(&spacing.opening);
         }
+        let comment_written = marker_line.as_ref().and_then(|line| line.comment);
         self.emit_head_lines(written_comments(node), root_column, |comment| {
             !goes_above_marker(node, comment)
+                && !comment_written.is_some_and(|written| std::ptr::eq(written, comment))
         });
         if let Some(source) = node.source() {
             self.emit_directive(node, source);
@@ -1341,9 +1341,12 @@ impl RoundTripEmitter {
         // `!tag` + `emit_value_after_colon(inner, 0)`. A loaded collection keeps
         // its source column, and any other untagged root sits flush.
         let tagged_root = node.synthetic && node.tag().is_some();
+        let properties_written = marker_line.is_some_and(|line| line.properties);
         match &node.kind {
             YamlNodeKind::Mapping(pairs) if node.style == NodeStyle::Block && !pairs.is_empty() => {
-                self.emit_anchor_tag_line(node, 0);
+                if !properties_written {
+                    self.emit_anchor_tag_line(node, 0);
+                }
                 let body = if tagged_root {
                     self.step()
                 } else {
@@ -1354,7 +1357,9 @@ impl RoundTripEmitter {
             YamlNodeKind::Sequence(items)
                 if node.style == NodeStyle::Block && !items.is_empty() =>
             {
-                self.emit_anchor_tag_line(node, 0);
+                if !properties_written {
+                    self.emit_anchor_tag_line(node, 0);
+                }
                 // Indentless keeps the dashes flush with the tag even for a tagged
                 // root sequence, as the fast encoder does.
                 let body = if tagged_root && !self.dump.indentless {
@@ -1378,7 +1383,9 @@ impl RoundTripEmitter {
                 self.buf.push(b'\n');
             }
             _ => {
-                self.emit_anchor_tag(node);
+                if !properties_written {
+                    self.emit_anchor_tag(node);
+                }
                 self.continuation_floor = 0;
                 self.root_content_start = self.buf.len();
                 // A root block scalar's body sits one step in, matching the fast
@@ -1389,6 +1396,48 @@ impl RoundTripEmitter {
             }
         }
         self.emit_below_document(node, root_column)
+    }
+
+    /// Write what the line of the `---` of `node`, just written, goes on with:
+    /// what `line` says, or only the blanks it ends in. Ends the line, unless
+    /// the content of the document is to follow on it.
+    fn emit_behind_start_marker(&mut self, node: &YamlNode, line: Option<&MarkerLine<'_>>) {
+        let Some(line) = line else {
+            // A value an include directive resolved to has those of its file.
+            if node.source().is_none() {
+                let blanks = node.blanks_behind_start_marker();
+                self.buf.extend_from_slice(blanks.as_bytes());
+            }
+            self.buf.push(b'\n');
+            return;
+        };
+
+        self.buf.extend_from_slice(line.behind.blanks.as_bytes());
+        if line.content {
+            return;
+        }
+
+        if line.properties {
+            self.emit_properties(node);
+        }
+        let Some(comment) = line.comment else {
+            let blanks = node.blanks_behind_properties();
+            self.buf.extend_from_slice(blanks.as_bytes());
+            self.buf.push(b'\n');
+            return;
+        };
+
+        if line.properties {
+            // None are recorded where the two did not share a line before.
+            let blanks = match &*line.behind.blanks_before_comment {
+                "" => " ",
+                blanks => blanks,
+            };
+            self.buf.extend_from_slice(blanks.as_bytes());
+        }
+        push_comment(&mut self.buf, comment.written());
+        self.buf.push(b'\n');
+        self.emit_blank_lines(comment.blank_after, &comment.whitespace_after);
     }
 
     /// Write what stands below the content of the document `node`, just
@@ -5355,6 +5404,71 @@ fn goes_above_marker(node: &YamlNode, comment: &HeadComment) -> bool {
     node.explicit_start && comment.above_marker
 }
 
+/// What the emitter writes behind the `---` of a document, on its line.
+struct MarkerLine<'a> {
+    /// What the source has there.
+    behind: &'a BehindMarker,
+    /// Whether the anchor and tag of the root end the line, or stand in front
+    /// of the comment that does.
+    properties: bool,
+    /// The comment that ends the line.
+    comment: Option<&'a HeadComment>,
+    /// Whether the content of the root follows, behind its anchor and tag, or
+    /// those alone for an empty root.
+    content: bool,
+}
+
+/// What goes behind the `---` of the document root `node`, on its line: what
+/// the source has there, as far as an edit left it a place on that line. `None`
+/// for a line with only the `---`, which holds for every document.
+///
+/// A block collection never starts on that line, and content below a comment
+/// line cannot either. The anchor and tag of an empty root are its content: a
+/// comment line below them would be one below the document.
+fn marker_line(node: &YamlNode) -> Option<MarkerLine<'_>> {
+    // What is there is around an include directive, not around its value.
+    if !node.explicit_start || node.source().is_some() {
+        return None;
+    }
+    let behind = node.document_spacing()?.behind_marker.as_ref()?;
+
+    let first_below = node
+        .comments()
+        .head
+        .iter()
+        .find(|comment| !goes_above_marker(node, comment));
+    let has_properties = node.anchor().is_some() || node.tag().is_some();
+    let properties_alone = has_properties && is_empty_scalar(node);
+    let line = MarkerLine {
+        behind,
+        properties: false,
+        comment: first_below.filter(|comment| comment.behind_marker),
+        content: false,
+    };
+
+    let held_content = match behind.part {
+        MarkerLinePart::Content => true,
+        MarkerLinePart::Properties => properties_alone,
+        MarkerLinePart::Comment => false,
+    };
+    if held_content && first_below.is_none() && !node.is_filled_block_collection() {
+        return Some(MarkerLine {
+            content: true,
+            ..line
+        });
+    }
+
+    let properties = has_properties
+        && !properties_alone
+        && match behind.part {
+            MarkerLinePart::Properties => true,
+            // Of content that became a block collection they can stay.
+            MarkerLinePart::Content => first_below.is_none(),
+            MarkerLinePart::Comment => false,
+        };
+    (properties || line.comment.is_some()).then_some(MarkerLine { properties, ..line })
+}
+
 /// The comments a node carries in the file being written. A node an include
 /// directive resolved to holds the comments of the file it was read from:
 /// they are written back with that file, so here it has the directive's own,
@@ -6131,21 +6245,16 @@ mod tests {
     /// read as one more line of the scalar. An indented one needs none.
     #[test]
     fn comment_after_an_unindented_root_block_scalar_keeps_the_end_marker() {
-        for (input, expected) in [
-            ("--- >\nx\n...\n# c\n", "---\n>\nx\n...\n# c\n"),
-            ("--- |\n...\n# c\n", "---\n|\n...\n# c\n"),
+        for input in [
+            "--- >\nx\n...\n# c\n",
+            "--- |\n...\n# c\n",
+            "---\n>\nx\n...\n# c\n",
             // Between documents too, where it stands above the next `---`.
-            (
-                "--- >\nx\n...\n# c\n--- y\n",
-                "---\n>\nx\n...\n# c\n---\ny\n",
-            ),
-            ("--- >\n  x\n# c\n--- y\n", "---\n>\n  x\n# c\n---\ny\n"),
-            ("--- >\nx\n...\n# c\n", "---\n>\nx\n...\n# c\n"),
-            ("|\n  x\n# c\n", "|\n  x\n# c\n"),
+            "--- >\nx\n...\n# c\n--- y\n",
+            "--- >\n  x\n# c\n--- y\n",
+            "|\n  x\n# c\n",
         ] {
-            let out = reemit(input);
-            assert_eq!(out, expected, "{input:?}");
-            assert!(same_value(input, &out), "{input:?} -> {out:?}");
+            assert_eq!(reemit(input), input);
         }
     }
 
@@ -6450,8 +6559,9 @@ mod tests {
 
     /// A plain scalar the source indented, which would open a directive or a
     /// document marker at column 0, is quoted where the emitter writes it
-    /// there: the root, after a `---`, behind a byte order mark, and a key of
-    /// a root mapping. A tag or anchor in front of it keeps it off column 0.
+    /// there: the root, below a `---`, behind a byte order mark, and a key of
+    /// a root mapping. A tag or anchor in front of it keeps it off column 0,
+    /// and so does a `---` on its line.
     #[test]
     fn plain_text_at_column_0_is_quoted_where_it_would_change_meaning() {
         for (input, expected) in [
@@ -6460,8 +6570,9 @@ mod tests {
             ("\t...\tx\n", "\"...\\tx\"\n"),
             (" --- a\n", "\"--- a\"\n"),
             (" ---\nb\n", "\"--- b\"\n"),
-            ("--- %x\n", "---\n\"%x\"\n"),
-            ("a\n--- %x\n", "a\n---\n\"%x\"\n"),
+            ("---\n %x\n", "---\n\"%x\"\n"),
+            ("a\n---\n %x\n", "a\n---\n\"%x\"\n"),
+            ("--- %x\n", "--- %x\n"),
             ("\u{feff} %x\n", "\u{feff}\"%x\"\n"),
             (" %x: 1\n %y: 2\n", "\"%x\": 1\n\"%y\": 2\n"),
             (" ... a: 1\n", "\"... a\": 1\n"),

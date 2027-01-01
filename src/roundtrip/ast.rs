@@ -205,8 +205,14 @@ pub struct DocumentSpacing {
     /// first document, or the directives or comments in front of that. Empty
     /// for every other document.
     pub above_marker: BlankRun,
-    /// The blank lines the document opens with: right below its `---`, or at
-    /// the start of a stream whose first document has none.
+    /// What goes on behind the `---` on its line. `None` where that line holds
+    /// nothing but blanks (see [`YamlNode::blanks_behind_start_marker`]), and
+    /// without a `---`.
+    pub behind_marker: Option<BehindMarker>,
+    /// The blank lines the document opens with: right below the line of its
+    /// `---`, or at the start of a stream whose first document has none. Empty
+    /// where a comment ends that line: those are below the comment (see
+    /// [`HeadComment::blank_after`]).
     pub opening: BlankRun,
     /// The `...` that closes the document, when it has one.
     pub end: Option<DocumentEnd>,
@@ -215,6 +221,33 @@ pub struct DocumentSpacing {
     /// Only written with a document below it. How the last one ends is up to
     /// the end of the source.
     pub closing: BlankRun,
+}
+
+/// What the line of a `---` holds behind it. It is about the place, so it stays
+/// with the document when its root gets another value, which may have no place
+/// on that line. The emitter decides that when it writes the line.
+#[derive(Debug, Clone)]
+pub struct BehindMarker {
+    /// The blanks between the `---` and what follows. Never empty.
+    pub blanks: Box<str>,
+    /// What follows.
+    pub part: MarkerLinePart,
+    /// The blanks between the anchor and tag of the root and the comment that
+    /// ends the line. Empty without both.
+    pub blanks_before_comment: Box<str>,
+}
+
+/// The part of a document that the line of its `---` goes on with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerLinePart {
+    /// A comment, with the document below it (see
+    /// [`HeadComment::behind_marker`]).
+    Comment,
+    /// The anchor and tag of the root, with its content on a line below them.
+    Properties,
+    /// The content of the root, behind the anchor and tag it may have. Those
+    /// alone for an empty root (`--- !t`).
+    Content,
 }
 
 /// The `...` line that closes a document. The comments above it are foot
@@ -1013,7 +1046,8 @@ impl YamlNode {
     }
 
     /// The spaces and tabs behind an anchor and tag that have a line of their
-    /// own, below the introducer or above the content of a document.
+    /// own, below the introducer or above the content of a document, or that
+    /// end the line of its `---`.
     pub fn blanks_behind_properties(&self) -> &str {
         self.line_end_blanks()
             .map_or("", |blanks| &blanks.properties)
@@ -1979,8 +2013,8 @@ impl YamlNode {
     /// Take the blank lines below the head comments from `loaded`, the ones the
     /// source holds there: an edit written in the source leaves them where they
     /// are. Lines set back to those loaded have all of them, the blanks at the
-    /// ends of the lines, the form and column of their `#`, and their side of a
-    /// `---`. Any others stand in the place of the loaded ones, above the blank
+    /// ends of the lines, the form and column of their `#`, and their place around
+    /// a `---`. Any others stand in the place of the loaded ones, above the blank
     /// lines below the last.
     ///
     /// The lines above an introducer and those below it are told apart: an
@@ -2013,6 +2047,7 @@ impl YamlNode {
                     comment.unspaced = loaded.unspaced;
                     comment.column_offset = loaded.column_offset;
                     comment.above_marker = loaded.above_marker;
+                    comment.behind_marker = loaded.behind_marker;
                 }
                 continue;
             }
@@ -2490,6 +2525,10 @@ pub struct HeadComment {
     /// to, where it is written back when that `---` is. Always `false` for a
     /// comment an edit set, which goes below the `---`.
     pub above_marker: bool,
+    /// Whether it stood on the line of the `---` of that document, behind it or
+    /// behind the anchor and tag there, with the content below. Always `false`
+    /// for a comment an edit set.
+    pub behind_marker: bool,
 }
 
 impl HeadComment {
@@ -2507,6 +2546,7 @@ impl HeadComment {
             line_end_blanks: Box::default(),
             column_offset: 0,
             above_marker: false,
+            behind_marker: false,
         }
     }
 
@@ -2524,6 +2564,7 @@ impl HeadComment {
             line_end_blanks: Box::default(),
             column_offset: 0,
             above_marker: false,
+            behind_marker: false,
         }
     }
 

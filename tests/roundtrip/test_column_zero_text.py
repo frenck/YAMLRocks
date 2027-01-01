@@ -79,13 +79,18 @@ def test_root_mapping_key_at_column_zero(src: str, expected: bytes):
 @pytest.mark.parametrize(
     ("src", "expected"),
     [
-        pytest.param("a: 1\n--- %x\n", b'a: 1\n---\n"%x"\n', id="on-the-marker-line"),
-        pytest.param("a: 1\n--- ... x\n", b'a: 1\n---\n"... x"\n', id="end-marker"),
+        pytest.param("a: 1\n--- %x\n", b"a: 1\n--- %x\n", id="on-the-marker-line"),
+        pytest.param(
+            "a: 1\n--- ... x\n",
+            b"a: 1\n--- ... x\n",
+            id="end-marker-on-the-marker-line",
+        ),
+        pytest.param("a: 1\n---\n ... x\n", b'a: 1\n---\n"... x"\n', id="end-marker"),
         pytest.param("a: 1\n---\n %x\n", b'a: 1\n---\n"%x"\n', id="below-the-marker"),
     ],
 )
 def test_root_scalar_of_a_later_document(src: str, expected: bytes):
-    """A root scalar written below a ``---`` line follows the same rule."""
+    """A root scalar below a ``---`` line follows the same rule, one on that line stays plain."""
     doc = yamlrocks.loads("z: 0\n---\n" + src, option=RT)
     # Deleting a document rebuilds the stream from the tree; an edit would
     # leave the document holding the scalar as it was written.

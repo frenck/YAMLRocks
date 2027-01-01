@@ -310,7 +310,7 @@ def test_comment_after_an_unindented_root_block_scalar():
     # leave the document holding the scalar as it was written.
     del doc[0]
     out = doc.to_yaml()
-    assert out == b"---\na: 1\n---\n>\nfolded\ntext\n...\n# trailing\n"
+    assert out == b"---\na: 1\n--- >\nfolded\ntext\n...\n# trailing\n"
     assert yamlrocks.loads_all(out) == [{"a": 1}, "folded text\n"]
 
 

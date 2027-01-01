@@ -15,8 +15,8 @@ use crate::scanner::{Comment, CommentText, ScalarStyle, ScanError, Span};
 
 use super::anchors::AnchorIndex;
 use super::ast::{
-    BlankRun, DocumentEnd, DocumentText, EmptyDocument, EmptyDocuments, FootComment, FootPlace,
-    HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind, FLOW_SPACE,
+    BehindMarker, BlankRun, DocumentEnd, DocumentText, EmptyDocument, EmptyDocuments, FootComment,
+    FootPlace, HeadComment, MarkerLinePart, NodeStyle, NodeTag, YamlNode, YamlNodeKind, FLOW_SPACE,
 };
 use super::data_rules::{DataReading, DataRules};
 use super::emit::line_break_of;
@@ -1069,6 +1069,7 @@ fn attach_comments(
         record_blanks_behind_value(node, Intro::None, &context, &mut state);
         if let Some(marker) = extents.get(index).and_then(|extent| extent.marker) {
             mark_comments_above_marker(node, marker, &comments[first..], &context);
+            mark_comment_behind_marker(node, marker, &comments[first..], &mut state, &context);
         }
         if let Some(marker) = extents.get(index).and_then(|extent| extent.end_marker) {
             attach_comments_below(node, marker.line, &context, &mut state);
@@ -1202,6 +1203,52 @@ fn mark_comments_above_marker(
     }
 }
 
+/// Mark the comment above the root `node` that stands on the line of its
+/// `---`, at `marker`, so it is written back there. `comments` is as for
+/// [`mark_comments_above_marker`]. A comment on that line behind the content of
+/// the root, or in it, is none above the root.
+fn mark_comment_behind_marker(
+    node: &mut YamlNode,
+    marker: Span,
+    comments: &[Comment],
+    state: &mut WalkState,
+    context: &CommentContext<'_>,
+) {
+    let part = node
+        .document_spacing()
+        .and_then(|spacing| spacing.behind_marker.as_ref())
+        .map(|behind| behind.part);
+    if matches!(part, None | Some(MarkerLinePart::Content)) {
+        return;
+    }
+
+    let above_marker = comments
+        .iter()
+        .take_while(|comment| comment.span.line < marker.line)
+        .count();
+    let Some(comment) = comments
+        .get(above_marker)
+        .filter(|comment| comment.span.line == marker.line)
+    else {
+        return;
+    };
+    // An empty root has the comment behind its value, not above it.
+    let Some(head) = node.head_comments_mut().get_mut(above_marker) else {
+        return;
+    };
+    head.behind_marker = true;
+    head.column_offset = 0;
+
+    if part == Some(MarkerLinePart::Properties) {
+        let before = &context.input[..comment.span.offset];
+        let blanks = &before[before.trim_end_matches([' ', '\t']).len()..];
+        let blanks = state.copy_blanks(blanks);
+        if let Some(behind) = &mut node.document_spacing_or_default().behind_marker {
+            behind.blanks_before_comment = blanks;
+        }
+    }
+}
+
 /// The blank lines at the start of the stream, above the `---` of the first
 /// document, `extent`, or the directives or comments in front of that.
 fn blank_lines_above_marker(
@@ -1218,10 +1265,10 @@ fn blank_lines_above_marker(
 /// The blank lines the document `extent` opens with, above whatever is written
 /// first in it: a comment, the anchor or tag of its `root`, or its content.
 ///
-/// None where something follows the `---` on its line: the emitter writes that
-/// below the `---`, so the blank lines are not the first there. Neither for a
-/// document behind a `...` without a `---` of its own: those are the ones the
-/// document above it ends with (see [`record_closing_blank_lines`]).
+/// None where a comment ends the line of the `---`: that comment keeps the ones
+/// below it. Neither for a document behind a `...` without a `---` of its own:
+/// those are the ones the document above it ends with (see
+/// [`record_closing_blank_lines`]).
 fn opening_blank_lines(
     extent: &DocumentExtent,
     root: &YamlNode,
@@ -1230,11 +1277,7 @@ fn opening_blank_lines(
 ) -> BlankRun {
     let first_line = match extent.marker {
         Some(marker) => {
-            let behind = &context.input[marker.offset + "---".len()..];
-            let alone = behind
-                .trim_start_matches([' ', '\t'])
-                .starts_with(['\n', '\r']);
-            if !alone {
+            if ends_in_comment(marker.line, context) {
                 return BlankRun::default();
             }
             marker.line + 1
@@ -1245,9 +1288,38 @@ fn opening_blank_lines(
     blank_run_from(first_line, root.span.line, context, state)
 }
 
-/// Record the blank lines at the start of the document `extent`, whose root is
-/// `node`: those above its `---` and those it opens with. Called before the
-/// walk takes the comments above the root.
+/// Whether the document root `node` is an anchor or a tag without content.
+fn is_empty_root(node: &YamlNode) -> bool {
+    matches!(node.kind, YamlNodeKind::Null) && (node.anchor().is_some() || node.tag().is_some())
+}
+
+/// What the document of the root `node` has behind its `---`, at `marker`, on
+/// the same line. `None` for nothing but blanks.
+fn behind_marker(
+    node: &YamlNode,
+    marker: Span,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) -> Option<BehindMarker> {
+    let behind = &context.input[marker.offset + "---".len()..];
+    let rest = behind.trim_start_matches([' ', '\t']);
+
+    let part = match rest.chars().next()? {
+        '\n' | '\r' => return None,
+        '#' => MarkerLinePart::Comment,
+        _ if is_empty_root(node) || node.span.line == marker.line => MarkerLinePart::Content,
+        _ => MarkerLinePart::Properties,
+    };
+    Some(BehindMarker {
+        blanks: state.copy_blanks(&behind[..behind.len() - rest.len()]),
+        part,
+        blanks_before_comment: Box::default(),
+    })
+}
+
+/// Record the start of the document `extent`, whose root is `node`: the blank
+/// lines above its `---`, what that line goes on with, and the blank lines it
+/// opens with. Called before the walk takes the comments above the root.
 fn record_opening_blank_lines(
     node: &mut YamlNode,
     extent: &DocumentExtent,
@@ -1257,9 +1329,26 @@ fn record_opening_blank_lines(
     let above_marker = blank_lines_above_marker(extent, context, state);
     let opening = opening_blank_lines(extent, node, context, state);
 
-    if above_marker.count > 0 || opening.count > 0 {
+    let behind_marker = extent
+        .marker
+        .and_then(|marker| behind_marker(node, marker, context, state));
+
+    // Its anchor and tag do not open their line, but they can end it.
+    let ends_in_properties = behind_marker.as_ref().is_some_and(|behind| {
+        behind.part == MarkerLinePart::Properties
+            || (behind.part == MarkerLinePart::Content && is_empty_root(node))
+    });
+    if let Some(marker) = extent.marker.filter(|_| ends_in_properties) {
+        if !ends_in_comment(marker.line, context) {
+            let blanks = state.copy_blanks(blanks_ending(marker.line, context));
+            node.set_blanks_behind_properties(blanks);
+        }
+    }
+
+    if above_marker.count > 0 || opening.count > 0 || behind_marker.is_some() {
         let spacing = node.document_spacing_or_default();
         spacing.above_marker = above_marker;
+        spacing.behind_marker = behind_marker;
         spacing.opening = opening;
     }
 }
@@ -2182,6 +2271,14 @@ fn has_comment_on(line: u32, context: &CommentContext<'_>, state: &WalkState) ->
         .any(|comment| comment.span.line == line)
 }
 
+/// Whether the source line `line` ends in a comment, wherever the walk is.
+fn ends_in_comment(line: u32, context: &CommentContext<'_>) -> bool {
+    context
+        .comments
+        .binary_search_by_key(&line, |comment| comment.span.line)
+        .is_ok()
+}
+
 /// The spaces and tabs the source line `line` ends in.
 fn blanks_ending<'a>(line: u32, context: &CommentContext<'a>) -> &'a str {
     let line = line as usize;
@@ -2529,6 +2626,7 @@ fn attach_comment_above(
         whitespace_after: blank_after.whitespace,
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
         above_marker: false,
+        behind_marker: false,
     });
 }
 
@@ -2732,6 +2830,7 @@ fn visit_for_comments_inner(
                 whitespace_after: Box::default(),
                 line_end_blanks,
                 above_marker: false,
+                behind_marker: false,
             });
         }
     }
@@ -2775,6 +2874,7 @@ fn visit_for_comments_inner(
                             whitespace_after: Box::default(),
                             line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
                             above_marker: false,
+                            behind_marker: false,
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
@@ -4444,8 +4544,8 @@ mod tests {
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::ast::{
-        BlankRun, Comments, FlowGap, FootComment, HeadComment, NodeStyle, NodeTag, YamlNode,
-        YamlNodeKind,
+        BlankRun, Comments, FlowGap, FootComment, HeadComment, MarkerLinePart, NodeStyle, NodeTag,
+        YamlNode, YamlNodeKind,
     };
     use crate::roundtrip::emit::emit_stream_with;
     use crate::scanner::ScalarStyle;
@@ -5497,20 +5597,50 @@ mod tests {
         }
     }
 
-    /// A rebuild moves what is on the line of a `---` below it, so the blank
-    /// lines around that have no place to go back to.
+    /// The blank lines below a directive have no place to go back to.
     #[test]
-    fn records_no_blank_lines_next_to_what_a_rebuild_moves() {
-        for source in [
-            "--- # c\n\na: 1\n",
-            "--- &x\n\na: 1\n",
-            "%YAML 1.2\n\n---\na: 1\n",
+    fn records_no_blank_lines_below_a_directive() {
+        let roots = compose("%YAML 1.2\n\n---\na: 1\n").expect("valid YAML");
+        assert!(roots.iter().all(|root| root.document_spacing().is_none()));
+    }
+
+    /// What the line of a `---` goes on with, and the blank lines below it: a
+    /// comment has those itself, and none are between the `---` and content.
+    #[test]
+    fn records_what_is_behind_the_start_marker() {
+        for (source, expected, opening) in [
+            ("--- \na: 1\n", None, 0),
+            ("---  text\n", Some(("  ", MarkerLinePart::Content, "")), 0),
+            (
+                "---\t!t |\n\n t\n",
+                Some(("\t", MarkerLinePart::Content, "")),
+                0,
+            ),
+            ("--- !t # c\n", Some((" ", MarkerLinePart::Content, "")), 0),
+            (
+                "--- &x\n\na: 1\n",
+                Some((" ", MarkerLinePart::Properties, "")),
+                1,
+            ),
+            (
+                "--- !t\t# c\n\nb\n",
+                Some((" ", MarkerLinePart::Properties, "\t")),
+                0,
+            ),
+            (
+                "--- # c\n\na: 1\n",
+                Some((" ", MarkerLinePart::Comment, "")),
+                0,
+            ),
         ] {
             let roots = compose(source).expect("valid YAML");
-            assert!(
-                roots.iter().all(|root| root.document_spacing().is_none()),
-                "{source:?}"
-            );
+            let spacing = roots[0].document_spacing().cloned().unwrap_or_default();
+            let behind = spacing.behind_marker.as_ref();
+            let recorded =
+                behind.map(|line| (&*line.blanks, line.part, &*line.blanks_before_comment));
+
+            assert_eq!(recorded, expected, "{source:?}");
+            assert_eq!(spacing.opening.count, opening, "{source:?}");
         }
     }
 
@@ -6290,7 +6420,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0, above_marker: false }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0, above_marker: false, behind_marker: false }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (
@@ -6335,7 +6465,7 @@ emits "\u{feff}--- \n---\n""#,
                 "%TAG !e! tag:example.com,2000:\n--- !e!x\nv\n",
                 r#"
 "v" Plain 2:0@40..2:1@41 "!e!x" ("tag:example.com,2000:x") | start true directives ["TAG !e! tag:example.com,2000:"] bom false None
-emits "%TAG !e! tag:example.com,2000:\n---\n!e!x v\n""#,
+emits "%TAG !e! tag:example.com,2000:\n--- !e!x\nv\n""#,
             ),
             (
                 "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n",

@@ -764,7 +764,8 @@ fn what_no_yaml_allows_is_rejected_under_every_option() {
             ),
             (
                 "-\n \n ...-\r ? \n ivate\n---\n!foo \"ba r\"> #?\nag5:examplC\r:r\"\n",
-                "Parse: unexpected content after quoted scalar at 7:12",
+                "Parse: a value must be indented past its mapping key \
+                 (a key needs a ':' on the same line) at 5:2",
             ),
         ],
     );

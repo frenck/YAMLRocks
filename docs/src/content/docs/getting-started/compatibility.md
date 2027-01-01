@@ -97,13 +97,14 @@ projects accidentally rely on this because PyYAML has been the default library
 for a long time. These cases are the migration edges that need real-world battle
 testing before 1.0.
 
-| Pattern                                                         | YAMLRocks position                    | Migration note                                                          |
-| --------------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------------------------- |
-| Comments not preceded by whitespace                             | Rejects as invalid YAML               | Add whitespace before `#` or quote the value when `#` is data.          |
-| Multi-line quoted scalar continuations at the block indent      | Rejects as invalid YAML               | Indent continuation lines past the parent block.                        |
-| Flow collection content not indented past the surrounding block | Accepted under `OPT_PYYAML_COMPAT`    | Strict mode rejects it; re-indent the collection or use block style.    |
-| Template files with `.yaml` extension                           | Not standalone YAML                   | Render with the owning tool first, or exclude from parser-level checks. |
-| Unknown application tags                                        | Preserved or passed through by opt-in | Register handlers only for tags the application wants to interpret.     |
+| Pattern                                                            | YAMLRocks position                    | Migration note                                                          |
+| ------------------------------------------------------------------ | ------------------------------------- | ----------------------------------------------------------------------- |
+| Comments not preceded by whitespace                                | Rejects as invalid YAML               | Add whitespace before `#` or quote the value when `#` is data.          |
+| Multi-line quoted scalar continuations at the block indent         | Rejects as invalid YAML               | Indent continuation lines past the parent block.                        |
+| Flow collection content not indented past the surrounding block    | Accepted under `OPT_PYYAML_COMPAT`    | Strict mode rejects it; re-indent the collection or use block style.    |
+| Block scalar `\|` or `>` on its own line, in the column of its key | Accepted, like PyYAML                 | Not valid by the spec; indent the `\|` or `>` past the key.             |
+| Template files with `.yaml` extension                              | Not standalone YAML                   | Render with the owning tool first, or exclude from parser-level checks. |
+| Unknown application tags                                           | Preserved or passed through by opt-in | Register handlers only for tags the application wants to interpret.     |
 
 These are not all permanent decisions. For each real downstream project, the
 question is whether a compatibility mode would make migration safer without

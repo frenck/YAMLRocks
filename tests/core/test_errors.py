@@ -197,6 +197,16 @@ def test_valid_block_scalar_header_still_parses(src, expected):
     assert yamlrocks.loads(src) == {"x": expected}
 
 
+# The readers that build different things from one document.
+ENTRY_PATHS = [
+    pytest.param(0, id="fast"),
+    pytest.param(yamlrocks.OPT_ROUND_TRIP, id="round-trip"),
+    pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+]
+
+COMPAT_PATHS = [pytest.param(yamlrocks.OPT_PYYAML_COMPAT, id="pyyaml-compat")]
+
+
 # -- Node properties at a mapping's own indent --
 #
 # A mapping value's anchor or tag must be indented past its key. A property at
@@ -215,6 +225,9 @@ def test_valid_block_scalar_header_still_parses(src, expected):
         pytest.param(b"k:\n&a c\n", id="anchored-scalar-without-colon"),
         pytest.param(b"k:\n&a |\n x\n", id="anchored-block-scalar"),
         pytest.param(b"a:\n  b:\n  &x\n  - c\n", id="nested-anchor-before-sequence"),
+        pytest.param(b"?\n&x a\n: 1\n", id="anchored-explicit-key"),
+        pytest.param(b"?\n!!seq\n- a\n: 1\n", id="tag-before-explicit-sequence-key"),
+        pytest.param(b"k:\n-\n!t a\n", id="tagged-entry-of-a-sequence"),
     ],
 )
 def test_property_that_starts_no_key_is_rejected(src):
@@ -226,6 +239,90 @@ def test_property_that_starts_no_key_is_rejected(src):
         yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
 
 
+# -- A value in the column of its key --
+#
+# A value on the line below its key must be indented past that key (YAML 1.2.2,
+# section 8.2.3). In the key's own column it is most often a key with a forgotten
+# colon (`host:\napi\nlogger:`). PyYAML and ruamel.yaml reject it too.
+
+
+@pytest.mark.parametrize("mode", [*ENTRY_PATHS, *COMPAT_PATHS])
+@pytest.mark.parametrize(
+    ("src", "line", "column"),
+    [
+        pytest.param(b"host:\napi\nlogger:\n  level: INFO\n", 2, 1, id="plain"),
+        pytest.param(b"k:\nv", 2, 1, id="plain-at-end"),
+        pytest.param(b"k:\r\nv\r\n", 2, 1, id="windows-line-breaks"),
+        pytest.param(b"k:\na\n  b\nz: 1\n", 2, 1, id="multi-line-plain"),
+        pytest.param(b'k:\n"v"\nz: 1\n', 2, 1, id="double-quoted"),
+        pytest.param(b"k:\n'v'\nz: 1\n", 2, 1, id="single-quoted"),
+        pytest.param(b'k:\n"a\n  b"\nz: 1\n', 2, 1, id="multi-line-quoted"),
+        pytest.param(b"k:\n[a, b]\nz: 1\n", 2, 1, id="flow-sequence"),
+        pytest.param(b"k:\n{a: b}\nz: 1\n", 2, 1, id="flow-mapping"),
+        pytest.param(b"k:\n[a,\n  b]\nz: 1\n", 2, 1, id="multi-line-flow"),
+        pytest.param(b"k:\n{{ include }}\nz: 1\n", 2, 1, id="helm-directive"),
+        pytest.param(b"a: &x 1\nk:\n*x\nz: 1\n", 3, 1, id="alias"),
+        pytest.param(b"a: &x 1\nk:\n*x", 3, 1, id="alias-at-end"),
+        pytest.param(b'"k":\nv\n', 2, 1, id="below-a-quoted-key"),
+        pytest.param(b"k: &x\nv\n", 2, 1, id="anchor-on-the-key-line"),
+        pytest.param(b"k: !include\nf.yaml\n", 2, 1, id="directive-on-the-key-line"),
+        pytest.param(b"k: # note\n# more\n\nv\n", 4, 1, id="below-comments"),
+        pytest.param(b"o:\n  k:\n  v\n  z: 1\n", 3, 3, id="nested"),
+        pytest.param(b"o:\n  k:\nv\n", 3, 1, id="left-of-the-key"),
+        pytest.param(b"- k:\n  v\n  z: 1\n", 2, 3, id="in-a-sequence"),
+        pytest.param(b'?\n"v"\n: 1\n', 2, 1, id="explicit-key"),
+        pytest.param(b"? k\n:\nv\n", 3, 1, id="explicit-value"),
+        pytest.param(b"k:\n-\nv\nz: 1\n", 3, 1, id="entry-of-a-sequence"),
+        pytest.param(b"k:\n- &x\n[v]\n", 3, 1, id="anchored-entry-of-a-sequence"),
+    ],
+)
+def test_value_in_the_column_of_its_key_is_rejected(src, line, column, mode):
+    """Reject a value that is not indented past its key, at the value itself."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksParseError,
+        match=r"^a value must be indented past its mapping key "
+        r"\(a key needs a ':' on the same line\)",
+    ) as caught:
+        yamlrocks.loads(src, option=mode)
+
+    assert (caught.value.line, caught.value.column) == (line, column)
+
+
+@pytest.mark.parametrize("mode", [*ENTRY_PATHS, *COMPAT_PATHS])
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param(b"k:\n- 1\nz: 2\n", {"k": [1], "z": 2}, id="sequence"),
+        pytest.param(b"? k\n:\n- 1\n", {"k": [1]}, id="sequence-as-explicit-value"),
+        pytest.param(b"k:\nz: 1\n", {"k": None, "z": 1}, id="next-key"),
+        pytest.param(b'k:\n"z": 1\n', {"k": None, "z": 1}, id="next-key-quoted"),
+        pytest.param(b"k:\n[z]: 1\n", {"k": None, ("z",): 1}, id="next-key-flow"),
+        pytest.param(
+            b"a: &x z\nk:\n*x : 1\n", {"a": "z", "k": None, "z": 1}, id="next-key-alias"
+        ),
+        pytest.param(b"k:\n? z\n: 1\n", {"k": None, "z": 1}, id="next-key-explicit"),
+        pytest.param(b"k:\n-\nz: 1\n", {"k": [None], "z": 1}, id="empty-entry"),
+        pytest.param(b"k:\n-\n- a\n", {"k": [None, "a"]}, id="entry-after-empty"),
+        pytest.param(b"k:\n v\n", {"k": "v"}, id="one-space"),
+        pytest.param(b"k:\n\n# note\n [v]\n", {"k": ["v"]}, id="one-space-flow"),
+        pytest.param(b"---\nv\n", "v", id="top-level-scalar"),
+        pytest.param(b"---\n[v]\n", ["v"], id="top-level-flow"),
+        pytest.param(b"k:\n...\n", {"k": None}, id="end-of-document"),
+        # Against the spec, but PyYAML, libyaml and ruamel.yaml read it too, and a
+        # `|` is no key with a forgotten colon.
+        pytest.param(b"k:\n|\n  v\n", {"k": "v\n"}, id="literal-block"),
+        pytest.param(b"k:\n-\n>\n  v\n", {"k": ["v\n"]}, id="folded-block-entry"),
+    ],
+)
+def test_what_may_stand_in_the_column_of_a_key(src, expected, mode):
+    """Keep what may follow a key in its column, and a value one space further."""
+    loaded = yamlrocks.loads(src, option=mode)
+    if mode == yamlrocks.OPT_ROUND_TRIP:
+        assert yamlrocks.dumps(loaded) == src
+        loaded = loaded.to_dict()
+    assert loaded == expected
+
+
 # -- A block mapping entry without `:` --
 #
 # Every entry of a block mapping is `key: value`, `? key` (with an optional
@@ -233,12 +330,6 @@ def test_property_that_starts_no_key_is_rejected(src):
 # has no `:`, so it is no entry at all: a Helm or Jinja directive, a bare flow
 # collection, a block scalar. PyYAML rejects each of these too. The error points
 # at the start of that node, where PyYAML starts the key it could not finish.
-
-ENTRY_PATHS = [
-    pytest.param(0, id="fast"),
-    pytest.param(yamlrocks.OPT_ROUND_TRIP, id="round-trip"),
-    pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
-]
 
 
 @pytest.mark.parametrize(

@@ -3394,6 +3394,50 @@ fn a_property_at_its_mapping_key_indent_must_start_a_key() {
     );
 }
 
+/// A scalar, alias or flow collection at or before a pending value's key indent
+/// is rejected when it is not the next key.
+#[test]
+fn a_value_at_its_mapping_key_indent_must_be_a_key() {
+    for (input, position) in [
+        ("a:\nb\n", "1:0@3"),
+        ("a:\n\"b\"\n", "1:0@3"),
+        ("a:\n'b'\n", "1:0@3"),
+        ("a:\n*b\n", "1:0@3"),
+        ("a:\n[b]\n", "1:0@3"),
+        ("a:\n{b: c}", "1:0@3"),
+        // Rejected where it starts, not where its line ends.
+        ("a:\n[b,\n c]\n", "1:0@3"),
+        // A property on the key's line leaves the value pending.
+        ("a: &x\nb\n", "1:0@6"),
+        // A `?` and a `-` wait for their node the same way.
+        ("?\n\"a\"\n", "1:0@2"),
+        ("a:\n-\nb\n", "2:0@5"),
+        // Past the outer key, but not past its own.
+        ("a:\n  b:\n  c\n", "2:2@10"),
+    ] {
+        assert_eq!(
+            error(input),
+            format!(
+                "{position} a value must be indented past its mapping key \
+                 (a key needs a ':' on the same line)"
+            ),
+            "{input:?}"
+        );
+    }
+}
+
+/// The same property rule holds for the node of a `?` and of a `-`.
+#[test]
+fn a_property_at_an_explicit_key_or_entry_must_start_a_key() {
+    for (input, position) in [("?\n&x a\n", "1:0@2"), ("a:\n-\n&x b\n", "2:0@5")] {
+        assert_eq!(
+            error(input),
+            format!("{position} a node property must be indented past its mapping key"),
+            "{input:?}"
+        );
+    }
+}
+
 /// A `&` or `*` with no name character after it is rejected.
 #[test]
 fn an_anchor_or_alias_needs_a_name() {

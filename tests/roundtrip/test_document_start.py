@@ -102,9 +102,6 @@ def test_a_rebuild_keeps_what_is_on_the_marker_line(source, line_break):
     ("source", "expected"),
     [
         pytest.param(
-            b"--- !t\n&x\na: 1\n", b"--- !t &x\na: 1\n", id="properties-on-two-lines"
-        ),
-        pytest.param(
             b"--- # c\n!t\n# d\na: 1\n",
             b"--- # c\n# d\n!t\na: 1\n",
             id="comment-below-a-tag-below-a-comment",

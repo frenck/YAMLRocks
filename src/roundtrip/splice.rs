@@ -3373,6 +3373,7 @@ impl Splicer<'_> {
             // Properties on a line of their own are among the lines that stay,
             // so the text has them on the line of the key, which is cut off.
             entry.set_properties_below_introducer(false);
+            entry.forget_properties_text();
             drop_blanks_above_value(&mut entry);
             let text = self.emitted(emit::emit_mapping_value(
                 &entry,

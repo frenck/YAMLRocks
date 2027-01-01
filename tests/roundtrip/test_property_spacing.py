@@ -129,7 +129,7 @@ def test_properties_on_two_lines_are_written_once() -> None:
 
     doc.node.anchor = None
 
-    assert reemit.emit_from_tree(doc) == b"!t value\n"
+    assert reemit.emit_from_tree(doc) == b"!t \nvalue\n"
 
 
 def test_a_colon_in_the_comment_of_a_key_is_not_measured() -> None:

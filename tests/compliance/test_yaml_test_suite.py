@@ -473,33 +473,8 @@ KEYED_INSERTS = [
 ]
 
 
-#: Cases whose mapping, written from its tree with a key added, does not read
-#: back. Not the insert: `view[key] = value` writes the same. The parser refuses
-#: an empty flow entry followed by a comma, `{? : , b: 1}` or `{: , b: 1}`,
-#: which is valid YAML; the emitter puts the new key behind it.
-INSERTED_KEY_UNREADABLE = {
-    "DFF7": "a flow `?` entry with an empty key and value, followed by a comma",
-    "NKF9": "a flow `:` entry with an empty key and value, followed by a comma",
-}
-
-
-def _inserted_key_params() -> list:
-    """Every valid case, with the ones a known parser bug breaks marked."""
-    params = []
-    for case_id in VALID_IDS:
-        marks = []
-        if reason := INSERTED_KEY_UNREADABLE.get(case_id):
-            marks.append(
-                pytest.mark.xfail(
-                    strict=True, raises=yamlrocks.YAMLRocksParseError, reason=reason
-                )
-            )
-        params.append(pytest.param(case_id, marks=marks, id=case_id))
-    return params
-
-
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
-@pytest.mark.parametrize("case_id", _inserted_key_params())
+@pytest.mark.parametrize("case_id", VALID_IDS)
 def test_valid_case_survives_an_inserted_key(case_id, newline):
     """A key inserted into any mapping reads back as itself, as the tree renders it.
 

@@ -410,6 +410,44 @@ def test_block_scalar_indicator_in_flow_is_fine_quoted_or_inside_a_text():
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param("{? , b: 1}", {None: None, "b": 1}, id="question-mark"),
+        pytest.param("{: , b: 1}", {None: None, "b": 1}, id="colon"),
+        pytest.param("{? : , b: 1}", {None: None, "b": 1}, id="both"),
+        pytest.param("{a: 1, : ,}", {"a": 1, None: None}, id="trailing-comma"),
+        pytest.param("{\n  : ,\n  # note\n}", {None: None}, id="over-lines"),
+        pytest.param("[? , a]", [{None: None}, "a"], id="question-mark-in-list"),
+        pytest.param("[: , a]", [{None: None}, "a"], id="colon-in-list"),
+    ],
+)
+def test_a_comma_follows_a_flow_entry_without_key_and_value(source, expected):
+    """A bare `?` or `:` in a flow collection is an entry, so a comma can follow it."""
+    assert yamlrocks.loads(source) == expected
+
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_dict() == expected
+    assert doc.to_yaml() == source.encode()
+
+
+@pytest.mark.parametrize("source", ["[? , , a]", "{: , , a}", "[, ?]", "{? ,, }"])
+def test_a_second_comma_behind_an_empty_flow_entry_is_refused(source):
+    """A comma with no entry in front of it is still an error behind a bare `?` or `:`."""
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="empty flow entry"):
+        yamlrocks.loads(source)
+
+
+def test_an_empty_key_set_in_a_flow_mapping_reads_back():
+    """A key without text set in front of another flow entry is written so it loads."""
+    doc = yamlrocks.loads(
+        b"k: {\n  # note\n  ? ,\n  b: 1\n  }\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+    doc["k"]["c"] = 2
+
+    assert yamlrocks.loads(doc.to_yaml()) == {"k": {None: None, "b": 1, "c": 2}}
+
+
 def test_a_copied_flow_text_reads_back_in_a_block_collection():
     """A text copied out of a flow list to a key stays that text, not a block scalar."""
     doc = yamlrocks.loads(b"z: ['|', a\n    b]\n", option=yamlrocks.OPT_ROUND_TRIP)

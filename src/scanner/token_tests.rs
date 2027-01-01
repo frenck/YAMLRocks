@@ -3352,6 +3352,19 @@ fn an_empty_flow_entry_is_rejected() {
     assert_eq!(error("{a: [, b]}\n"), "0:5@5 empty flow entry (stray ',')");
 }
 
+/// A bare `?` or `:` is an entry with an empty key, so a comma can follow it.
+#[test]
+fn a_comma_follows_an_entry_of_only_an_indicator() {
+    for input in ["{? , b: 1}\n", "{: , b: 1}\n", "[? , a]\n", "[: , a]\n"] {
+        render_stream(&mut Scanner::new(input)).expect("scans cleanly");
+    }
+
+    // The comma behind that one still has no entry in front of it.
+    assert_eq!(error("[? , , a]\n"), "0:5@5 empty flow entry (stray ',')");
+
+    assert_eq!(error("{: , , a}\n"), "0:5@5 empty flow entry (stray ',')");
+}
+
 /// A `-` entry cannot follow a key's `:` or a property on the same line.
 #[test]
 fn a_block_sequence_cannot_start_inline() {

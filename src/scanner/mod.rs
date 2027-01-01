@@ -147,9 +147,9 @@ struct FlowState {
     /// opened. A flow continuation line must be indented past it. Set before
     /// anything reads it, so its starting value never matters.
     block_indent: i32,
-    /// Whether a value has been scanned since the last flow separator (`,`) or
-    /// opening bracket. Used to reject empty flow entries (a leading or repeated
-    /// comma).
+    /// Whether a value, or the `?` or `:` of an entry without one, has been
+    /// scanned since the last flow separator (`,`) or opening bracket. Used to
+    /// reject empty flow entries (a leading or repeated comma).
     value_seen: bool,
     /// Whether the previous flow token completed a node value, so the next
     /// node must be preceded by a separator (`,`, or a `:`/`?` introducing a
@@ -1410,6 +1410,9 @@ impl<'input> Scanner<'input> {
         if self.flow_level > 0 {
             self.flow.explicit_key = true;
             self.flow.key_start = None;
+            // A bare `?` is an entry by itself, with an empty key: a `,` can
+            // follow it (`{? , b: 1}`).
+            self.flow.value_seen = true;
         } else {
             self.block_node_pending = true;
         }
@@ -1487,6 +1490,10 @@ impl<'input> Scanner<'input> {
         self.flow.explicit_key = false;
         if self.flow_level == 0 {
             self.block_node_pending = true;
+        } else {
+            // A bare `:` is an entry by itself, with an empty key and value:
+            // a `,` can follow it (`{: , b: 1}`).
+            self.flow.value_seen = true;
         }
         self.tokens.push_back(Token::new(TokenKind::Value, span));
         Ok(())

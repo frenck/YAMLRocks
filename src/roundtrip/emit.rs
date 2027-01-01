@@ -5371,12 +5371,19 @@ fn loaded_text_column(scalar: &YamlNode) -> Option<usize> {
 }
 
 /// The number of spaces that `text` has in front of its first line that holds
-/// more than spaces.
+/// more than spaces. It reads no further than the start of that line, however
+/// long the line is.
 fn leading_spaces_of_first_text_line(text: &str) -> Option<usize> {
-    text.split(['\n', '\r'])
-        .map(|line| (line.len(), line.trim_start_matches(' ').len()))
-        .find(|&(_, rest)| rest > 0)
-        .map(|(length, rest)| length - rest)
+    let mut spaces = 0;
+
+    for byte in text.bytes() {
+        match byte {
+            b' ' => spaces += 1,
+            b'\n' | b'\r' => spaces = 0,
+            _ => return Some(spaces),
+        }
+    }
+    None
 }
 
 /// The column a reader detects a block scalar's indentation at, from its

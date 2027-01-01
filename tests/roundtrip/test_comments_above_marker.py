@@ -384,3 +384,39 @@ def test_a_document_set_below_a_block_scalar_keeps_its_comment_out_of_the_text(
         assert yamlrocks.loads_all(output) == doc.to_dict()
         assert yamlrocks.loads_all(output)[1] == text
         assert output.count(b"# g") == 2
+
+
+@pytest.mark.parametrize(
+    ("middle", "comment"),
+    [
+        pytest.param(b"---\nk: |\n    t\n", b"  # g\n", id="left-of-the-text"),
+        pytest.param(b"---\n|\n  t\n", b"# g\n", id="at-the-column-of-the-text"),
+        pytest.param(b"---\nk: |\n   t\n", b"  # g\n", id="one-left-of-the-text"),
+        pytest.param(
+            b"---\nk: |4\n      t\n", b"  # g\n", id="left-of-a-text-with-an-indicator"
+        ),
+        pytest.param(b"---\nk: |1\n  t\n", b"# g\n", id="in-a-text-with-an-indicator"),
+        pytest.param(b"---\nk: |2\n\n", b"# g\n", id="below-a-text-without-a-line"),
+    ],
+)
+def test_a_comment_set_below_a_block_scalar_moves_only_out_of_the_text(
+    middle: bytes, comment: bytes
+) -> None:
+    """A comment a document brings below an unchanged block scalar keeps its column left of the text."""
+    doc = yamlrocks.loads(b"  # g\n---\na: 1\n" + middle + b"---\nb: 1\n", option=RT)
+
+    doc[2] = doc[0].node
+
+    expected = b"  # g\n---\na: 1\n" + middle + comment + b"---\na: 1\n"
+    assert doc.to_yaml() == expected
+    assert yamlrocks.loads_all(expected) == doc.to_dict()
+
+
+def test_a_comment_below_a_text_with_an_indicator_stays_next_to_an_edit() -> None:
+    """An edit of the next document leaves a comment left of a text with an indentation indicator."""
+    source = b"a: |2\n    t\n # c\n---\nflow: {k: 1}\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc[1]["flow"]["n"] = 2
+
+    assert doc.to_yaml() == b"a: |2\n    t\n # c\n---\nflow: {k: 1, n: 2}\n"

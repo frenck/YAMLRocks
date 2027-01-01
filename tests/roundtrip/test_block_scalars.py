@@ -559,6 +559,8 @@ def test_a_copied_block_scalar_does_not_read_on_into_the_lines_below(
         pytest.param(b"k:\n  a: |\n      t\n   # c\n  b: 1\n", id="nested"),
         pytest.param(b"k:\n  - |\n      t\n     # c\n  - 2\n", id="nested-list"),
         pytest.param(b"- a: |\n      t\n   # c\n  b: 1\n", id="mapping-in-a-list"),
+        pytest.param(b"a: |2\n    t\n # c\nb: 1\n", id="indentation-indicator"),
+        pytest.param(b"k:\n  a: >1-\n     t\n   # c\nb: 1\n", id="nested-indicator"),
     ],
 )
 def test_a_comment_left_of_a_text_keeps_its_column(
@@ -577,21 +579,16 @@ def test_a_comment_left_of_a_text_keeps_its_column(
     ("source", "expected"),
     [
         pytest.param(
-            b"a: |2\n    t\n # c\nb: 1\n",
-            b"a: |2\n    t\n# c\nb: 1\n",
-            id="indentation-indicator",
-        ),
-        pytest.param(
             b"a: |2\n\n # c\nb: 1\n",
             b"a: |2\n\n# c\nb: 1\n",
             id="indentation-indicator-without-text",
         ),
     ],
 )
-def test_a_comment_left_of_a_text_with_an_indicator_moves_out(
+def test_a_comment_left_of_a_text_without_a_line_moves_out(
     source: bytes, expected: bytes
 ) -> None:
-    """Below a header with an indentation indicator, whose text column the header sets, the comment still moves out."""
+    """Below a text without a line that shows its column, the comment still moves out."""
     doc = yamlrocks.loads(source, option=RT)
 
     output = reemit.emit_from_tree(doc)

@@ -60,6 +60,15 @@ struct PendingKey {
     had_tab: bool,
 }
 
+/// A node that has a place only as the start of the next key; see
+/// [`Scanner::unkeyed_node`].
+#[derive(Clone, Copy)]
+struct UnkeyedNode {
+    span: Span,
+    /// Whether it is an anchor or tag, which have their own message.
+    is_property: bool,
+}
+
 /// Where the entry a flow collection opens in stands with its key, saved
 /// while the collection is open: the inner entries have their own.
 #[derive(Clone, Copy)]
@@ -403,11 +412,19 @@ pub struct Scanner<'input> {
     /// mapping (`- key: value\n - item`, an error) from a `-` that folds into a
     /// preceding plain scalar (`- a\n - b`, one scalar, no level was closed).
     unwound_block_level: bool,
-    /// Whether a block mapping value is awaiting its node (a `:` was emitted
-    /// whose value has not yet been produced). A node property (anchor/tag) at
-    /// or before the mapping's own indent cannot belong to that value; see
-    /// [`Self::unkeyed_property`].
-    block_value_pending: bool,
+    /// Whether a `:`, `?` or `-` is awaiting its node (it was emitted, and so
+    /// far nothing but an anchor or tag came after it).
+    block_node_pending: bool,
+    /// Whether the block token being fetched stands at or before the indent of
+    /// its mapping while a node is pending ([`Self::block_node_pending`]). That
+    /// node must be indented past the key, so this token can only start the
+    /// next key or entry. A scalar that turns out to be no key is rejected: most
+    /// often its `:` was forgotten (`host:\napi\nport: 1`).
+    ///
+    /// A block scalar is let through. The spec wants its `|` or `>` indented as
+    /// well, but PyYAML, libyaml and ruamel.yaml all read `key:\n|\n  text`, and
+    /// it cannot be a key with a forgotten `:`.
+    node_unindented: bool,
     /// Source line of the most recent `:` value indicator, or [`NO_LINE`]. A
     /// block sequence entry on that same line (`key: - a`) is invalid: the
     /// sequence value must begin on the next line.
@@ -440,14 +457,14 @@ pub struct Scanner<'input> {
     /// arriving on its line is then reported as an overlong key. Block context
     /// only.
     overlong_key: Option<Span>,
-    /// A node property found at or before the indent of a mapping whose value
-    /// is still pending. The value's own properties must be indented past its
-    /// key, so such a property can only start the next implicit key on its line
-    /// (`key:\n&a next: 1`, the empty `key` followed by an anchored key). It is
-    /// held here until a `:` on that line confirms the key; if the possible key
-    /// is dropped instead (`seq:\n&anchor\n- a`, `key: &x\n!!map\n  a: b`), the
-    /// property is rejected. Block context only.
-    unkeyed_property: Option<Span>,
+    /// A property, alias or flow collection found at or before the indent of a
+    /// mapping whose value is still pending. The value must be indented past
+    /// its key, so such a node can only start the next implicit key on its line
+    /// (`key:\n&a next: 1`, the empty `key` followed by an anchored key). Its
+    /// error is held here until a `:` on that line confirms the key; if the
+    /// possible key is dropped instead (`seq:\n&anchor\n- a`, `key:\n[a]`), the
+    /// error is raised. Block context only.
+    unkeyed_node: Option<UnkeyedNode>,
 
     // Document level.
     /// Whether the cursor is still on the line of a `---` document-start marker.
@@ -489,7 +506,8 @@ impl<'input> Scanner<'input> {
             tab_before_token: false,
             after_block_entry: false,
             unwound_block_level: false,
-            block_value_pending: false,
+            block_node_pending: false,
+            node_unindented: false,
             value_indicator_line: NO_LINE,
             property_line: NO_LINE,
             flow_level: 0,
@@ -498,7 +516,7 @@ impl<'input> Scanner<'input> {
             simple_key_allowed: true,
             simple_key: None,
             overlong_key: None,
-            unkeyed_property: None,
+            unkeyed_node: None,
             on_doc_start_line: false,
             directives_allowed: true,
             comments: Vec::new(),
@@ -669,9 +687,7 @@ impl<'input> Scanner<'input> {
             return;
         };
 
-        // A property waiting on this key is reported when the key is dropped
-        // for good; keep that error where it is instead of preempting it.
-        if self.unkeyed_property.is_some() || !self.implicit_key_too_long(key.span) {
+        if !self.implicit_key_too_long(key.span) {
             return;
         }
 
@@ -827,12 +843,14 @@ impl<'input> Scanner<'input> {
     }
 
     fn fetch_block_token(&mut self, ch: char) -> Result<(), ScanError> {
+        self.node_unindented =
+            self.block_node_pending && self.reader.column() as i32 <= self.current_indent;
         // Any token other than a node property (anchor/tag) settles a pending
-        // mapping value: a scalar/collection fills it, a new key/entry leaves it
-        // null. Only a property keeps the value open, so the indentation of a
-        // property continuation can still be checked against the key.
+        // node: a scalar/collection fills it, a new key/entry leaves it null.
+        // Only a property keeps it open, so the indentation of what follows the
+        // property can still be checked against the key.
         if !matches!(ch, '&' | '!') {
-            self.block_value_pending = false;
+            self.block_node_pending = false;
         }
         // Each block token clears the "just after a `-`" state; a block entry
         // re-sets it at the end of `fetch_block_entry`. Capture it first so the
@@ -958,9 +976,12 @@ impl<'input> Scanner<'input> {
                     self.tab_before_token = false;
                     // A block simple key must complete on its own line; once the
                     // line ends with no `:`, it was an ordinary node.
-                    if self
-                        .simple_key
-                        .is_some_and(|key| key.span.line != self.reader.line())
+                    // A node waiting on that key is rejected here too, also
+                    // when the key was dropped before for its length.
+                    if self.unkeyed_node.is_some()
+                        || self
+                            .simple_key
+                            .is_some_and(|key| key.span.line != self.reader.line())
                     {
                         self.drop_simple_key()?;
                     }
@@ -1207,6 +1228,7 @@ impl<'input> Scanner<'input> {
             // (`[a, b]: c`). Record it as a possible simple key so a following
             // `:` inserts the mapping start and `Key` marker before it.
             self.note_possible_simple_key(span);
+            self.hold_unindented_node(span, false);
         }
         self.reader.advance();
         self.flow_level += 1;
@@ -1346,6 +1368,7 @@ impl<'input> Scanner<'input> {
         }
         self.simple_key_allowed = true;
         self.after_block_entry = true;
+        self.block_node_pending = true;
         self.tokens
             .push_back(Token::new(TokenKind::BlockEntry, span));
         Ok(())
@@ -1383,6 +1406,8 @@ impl<'input> Scanner<'input> {
         if self.flow_level > 0 {
             self.flow.explicit_key = true;
             self.flow.key_start = None;
+        } else {
+            self.block_node_pending = true;
         }
         self.tokens
             .push_back(Token::new(TokenKind::Key { explicit: true }, span));
@@ -1423,9 +1448,9 @@ impl<'input> Scanner<'input> {
                 if self.implicit_key_too_long(key.span) {
                     return Err(overlong_key_error(key.span));
                 }
-                // The key this `:` confirms is what a property at the pending
+                // The key this `:` confirms is what a node at the pending
                 // value's indent was waiting to start.
-                self.unkeyed_property = None;
+                self.unkeyed_node = None;
                 // A property-prefixed key (`&a key:`) confirmed by this `:`.
                 // Insert the mapping-start and key marker retroactively at the
                 // key's own column, before its buffered tokens.
@@ -1457,42 +1482,29 @@ impl<'input> Scanner<'input> {
         self.flow.need_sep = false;
         self.flow.explicit_key = false;
         if self.flow_level == 0 {
-            self.block_value_pending = true;
+            self.block_node_pending = true;
         }
         self.tokens.push_back(Token::new(TokenKind::Value, span));
         Ok(())
     }
 
-    /// Check a node property (anchor/tag) that lands at or before the indent of
-    /// a mapping whose value is still pending. The value's own properties must
-    /// be indented past its key, so this one is valid only as the start of the
-    /// next implicit key on its line (`key:\n&a next: 1`, where `key` is empty).
-    /// Whether a `:` follows is not known yet, so the property is held in
-    /// [`Self::unkeyed_property`] as a possible simple key; a property that
-    /// cannot start one is rejected right away. An inline property
-    /// (`key: &x value`) sits to the right of the key and is never checked.
-    fn check_property_value_indent(&mut self, span: Span) -> Result<(), ScanError> {
-        let at_or_before_indent = (self.reader.column() as i32) <= self.current_indent;
-        if self.flow_level > 0 || !self.block_value_pending || !at_or_before_indent {
-            return Ok(());
+    /// Hold a property, alias or flow collection that is not indented past the
+    /// key whose value is still pending ([`Self::node_unindented`]). Whether a
+    /// `:` makes it the next key is not known yet; see [`Self::unkeyed_node`].
+    fn hold_unindented_node(&mut self, span: Span, is_property: bool) {
+        if self.node_unindented {
+            self.unkeyed_node = Some(UnkeyedNode { span, is_property });
         }
-
-        let starts_simple_key = self.simple_key_allowed && self.simple_key.is_none();
-        if !starts_simple_key {
-            return Err(unkeyed_property_error(span));
-        }
-
-        self.unkeyed_property = Some(span);
-        Ok(())
     }
 
     /// Forget the pending possible simple key: the `:` that would confirm it
-    /// can no longer come. A property waiting on that key to give it a place
-    /// ([`Self::unkeyed_property`]) belongs to no node, so it is rejected here.
+    /// can no longer come. A node waiting on that key to give it a place
+    /// ([`Self::unkeyed_node`]) has none, so it is rejected here.
     fn drop_simple_key(&mut self) -> Result<(), ScanError> {
         self.simple_key = None;
-        match self.unkeyed_property.take() {
-            Some(span) => Err(unkeyed_property_error(span)),
+        match self.unkeyed_node.take() {
+            Some(node) if node.is_property => Err(unkeyed_property_error(node.span)),
+            Some(node) => Err(unkeyed_value_error(node.span)),
             None => Ok(()),
         }
     }
@@ -1515,7 +1527,6 @@ impl<'input> Scanner<'input> {
 
     fn fetch_anchor(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
-        self.check_property_value_indent(span)?;
         self.note_possible_simple_key(span);
         self.reader.advance(); // skip '&'
         let start = self.reader.offset();
@@ -1529,6 +1540,7 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = false;
         if self.flow_level == 0 {
             self.property_line = span.line;
+            self.hold_unindented_node(span, true);
         }
         self.tokens
             .push_back(Token::new(TokenKind::Anchor(name), span));
@@ -1554,6 +1566,8 @@ impl<'input> Scanner<'input> {
         // An alias is a complete node; a following node needs a separator.
         if self.flow_level > 0 {
             self.flow.finish_node(span.line);
+        } else {
+            self.hold_unindented_node(span, false);
         }
         self.tokens
             .push_back(Token::new(TokenKind::Alias(name), span));
@@ -1564,10 +1578,10 @@ impl<'input> Scanner<'input> {
 
     fn fetch_tag(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
-        self.check_property_value_indent(span)?;
         self.note_possible_simple_key(span);
         if self.flow_level == 0 {
             self.property_line = span.line;
+            self.hold_unindented_node(span, true);
         }
         self.reader.advance(); // skip first '!'
         let start = self.reader.offset();
@@ -1733,7 +1747,7 @@ impl<'input> Scanner<'input> {
             let val_span = self.reader.span();
             if self.flow_level == 0 {
                 self.value_indicator_line = val_span.line;
-                self.block_value_pending = true;
+                self.block_node_pending = true;
             }
             self.reader.advance(); // skip ':'
             if !self.reader.is_eof() && self.reader.peek() == ' ' {
@@ -1751,6 +1765,8 @@ impl<'input> Scanner<'input> {
         self.tokens.push_back(scalar);
         if self.flow_level > 0 {
             self.flow.finish_json_node(span.line);
+        } else if self.node_unindented {
+            return Err(unkeyed_value_error(span));
         }
         Ok(())
     }
@@ -1873,7 +1889,7 @@ impl<'input> Scanner<'input> {
                 let val_span = self.reader.span();
                 if self.flow_level == 0 {
                     self.value_indicator_line = val_span.line;
-                    self.block_value_pending = true;
+                    self.block_node_pending = true;
                 }
                 self.reader.advance(); // skip ':'
                 if !self.reader.is_eof() && self.reader.peek() == ' ' {
@@ -1913,6 +1929,8 @@ impl<'input> Scanner<'input> {
         // A completed plain value owes a separator before the next flow node.
         if self.flow_level > 0 {
             self.flow.finish_node(span.line);
+        } else if self.node_unindented {
+            return Err(unkeyed_value_error(span));
         }
         Ok(())
     }
@@ -2021,6 +2039,15 @@ fn overlong_key_error(span: Span) -> ScanError {
             "an implicit mapping key cannot be longer than {MAX_IMPLICIT_KEY_CHARS} characters \
              (write a longer key as an explicit '? ' key)"
         ),
+        span,
+    )
+}
+
+/// A value that is neither indented past its mapping key nor a key itself.
+/// The usual cause is a forgotten `:`, so the message points there as well.
+fn unkeyed_value_error(span: Span) -> ScanError {
+    ScanError::new(
+        "a value must be indented past its mapping key (a key needs a ':' on the same line)",
         span,
     )
 }

@@ -596,6 +596,30 @@ yamlrocks.loads(b"a: 'unterminated")
 
 See [exceptions](/reference/exceptions/) for the full error model.
 
+### A forgotten colon
+
+A value may stand on the line below its key, but it must be indented past that
+key. Text in the column of the key is most often a key that lacks its `:`, so it
+raises at that line instead of quietly becoming a value:
+
+<!-- verify: raises YAMLRocksParseError -->
+
+```python
+import yamlrocks
+
+source = """\
+host:
+api
+logger:
+  level: INFO
+"""
+
+yamlrocks.loads(source)
+# yamlrocks.YAMLRocksParseError: a value must be indented past its mapping key (a key needs a ':' on the same line) at line 2, column 1
+```
+
+A list is the exception: its dashes may stand in the column of the key.
+
 ## See also
 
 - [Dumping YAML](/guides/dumping/): the reverse direction.

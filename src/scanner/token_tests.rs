@@ -3394,6 +3394,73 @@ fn a_property_at_its_mapping_key_indent_must_start_a_key() {
     );
 }
 
+/// A scalar, alias or flow collection at or before a pending value's key indent
+/// is rejected when it is not the next key.
+#[test]
+fn a_value_at_its_mapping_key_indent_must_be_a_key() {
+    for (input, position) in [
+        ("a:\nb\n", "1:0@3"),
+        ("a:\n\"b\"\n", "1:0@3"),
+        ("a:\n'b'\n", "1:0@3"),
+        ("a:\n*b\n", "1:0@3"),
+        ("a:\n[b]\n", "1:0@3"),
+        ("a:\n{b: c}", "1:0@3"),
+        // Rejected where it starts, not where its line ends.
+        ("a:\n[b,\n c]\n", "1:0@3"),
+        // A property on the key's line leaves the value pending.
+        ("a: &x\nb\n", "1:0@6"),
+        // A `?` and a `-` wait for their node the same way.
+        ("?\n\"a\"\n", "1:0@2"),
+        ("a:\n-\nb\n", "2:0@5"),
+        // Past the outer key, but not past its own.
+        ("a:\n  b:\n  c\n", "2:2@10"),
+    ] {
+        assert_eq!(
+            error(input),
+            format!(
+                "{position} a value must be indented past its mapping key \
+                 (a key needs a ':' on the same line)"
+            ),
+            "{input:?}"
+        );
+    }
+}
+
+/// A flow collection at the key's indent that grows past the key length limit
+/// gives its tokens away instead of holding them all until its line ends, and
+/// is still rejected there, as a value or as an overlong key.
+#[test]
+fn a_long_value_at_its_mapping_key_indent_is_not_buffered() {
+    let long = "x, ".repeat(5_000);
+
+    let input = format!("k:\n[{long}x]\n");
+    let mut scanner = Scanner::new(&input);
+    let mut most_queued = 0;
+    let rejected = loop {
+        match scanner.next_token() {
+            Ok(_) => most_queued = most_queued.max(scanner.tokens.len()),
+            Err(error) => break error,
+        }
+    };
+    assert!(most_queued < 2_000, "{most_queued} tokens queued");
+    assert!(rejected.message.starts_with("a value must be indented"));
+    assert_eq!((rejected.span.line, rejected.span.column), (1, 0));
+
+    assert!(error(&format!("k:\n[{long}x]: 1\n")).starts_with("1:0@3 an implicit"));
+}
+
+/// The same property rule holds for the node of a `?` and of a `-`.
+#[test]
+fn a_property_at_an_explicit_key_or_entry_must_start_a_key() {
+    for (input, position) in [("?\n&x a\n", "1:0@2"), ("a:\n-\n&x b\n", "2:0@5")] {
+        assert_eq!(
+            error(input),
+            format!("{position} a node property must be indented past its mapping key"),
+            "{input:?}"
+        );
+    }
+}
+
 /// A `&` or `*` with no name character after it is rejected.
 #[test]
 fn an_anchor_or_alias_needs_a_name() {

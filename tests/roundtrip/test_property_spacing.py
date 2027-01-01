@@ -177,3 +177,55 @@ def test_a_flow_key_of_properties_alone_keeps_the_blanks_behind_it(
 
     assert once == source
     assert twice == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: !t  # c\n  f: 1\n", id="tag-above-a-mapping"),
+        pytest.param(b"a: !t   # c\n  - 1\n", id="tag-above-a-list"),
+        pytest.param(b"a: &x  # c\n  f: 1\n", id="anchor"),
+        pytest.param(b"a: !t &x   # c\n  f: 1\n", id="tag-and-anchor"),
+        pytest.param(b"- !t  # c\n  f: 1\n", id="behind-a-dash"),
+        pytest.param(b"a: !t  # c\n  text\n", id="above-a-text"),
+        pytest.param(b"a: !t  # c\n  [1]\n", id="above-a-flow-list"),
+        pytest.param(b"a: !t  # c\n", id="empty-value"),
+        pytest.param(b"a: !t # c\n  f: 1\n", id="one-blank"),
+    ],
+)
+def test_a_comment_behind_properties_on_the_key_line_keeps_its_blanks(
+    source: bytes,
+) -> None:
+    """The blanks between an anchor or tag and the comment behind it are rebuilt."""
+    assert reemit.emit_from_tree(yamlrocks.loads(source, option=RT)) == source
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda node: setattr(node, "tag", None),
+            b"a:   # c\n  f: 1\n",
+            id="tag-removed",
+        ),
+        pytest.param(
+            lambda node: setattr(node, "anchor", "x"),
+            b"a: !t &x   # c\n  f: 1\n",
+            id="anchor-set",
+        ),
+        pytest.param(
+            lambda node: setattr(node, "comment", "new"),
+            b"a: !t # new\n  f: 1\n",
+            id="comment-set",
+        ),
+    ],
+)
+def test_an_edit_on_the_key_line_keeps_or_resets_the_blanks(
+    edit: object, expected: bytes
+) -> None:
+    """The comment keeps its distance through a property edit; a new one gets one blank."""
+    doc = yamlrocks.loads(b"a: !t   # c\n  f: 1\n", option=RT)
+
+    edit(doc.node["a"])  # type: ignore[operator]
+
+    assert reemit.emit_both_ways(doc) == expected

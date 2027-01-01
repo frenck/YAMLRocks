@@ -2474,13 +2474,9 @@ fn attach_comment_above(
         node.set_inline_unspaced(comment.unspaced);
         node.set_blanks_behind_inline(state.copy_blanks(&comment.line_end_blanks));
         // Alignment padding: the blanks in front of the `#`, which follow the
-        // `:`/`-` however far the key's end is from its `:` (`a :`). An anchor
-        // or tag is emitted in that gap (`key: &a # note`), and its own padding
-        // is not kept; those fall back to a single space, as the `value_pad`
-        // rule does.
-        if node.anchor().is_none() && node.tag().is_none() {
-            node.set_inline_spaces(blanks_before(comment, context.input));
-        }
+        // `:`/`-` however far the key's end is from its `:` (`a :`), or the
+        // anchor or tag written in between (`key: &a  # note`).
+        node.set_inline_spaces(blanks_before(comment, context.input));
         node.inline_before_value = true;
         // Without an anchor or a tag there is nothing to place: the node keeps
         // what its own line said about one it gets later.

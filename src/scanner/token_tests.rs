@@ -3247,6 +3247,21 @@ fn reserved_indicators_cannot_start_a_plain_scalar() {
     );
 }
 
+/// `|` and `>` open a block scalar, which a flow collection cannot hold, and
+/// no indicator starts a plain scalar.
+#[test]
+fn block_scalar_indicators_cannot_start_a_plain_scalar_in_flow() {
+    assert_eq!(
+        error("[|a]\n"),
+        "0:1@1 '|' cannot start a plain scalar in a flow collection; quote the text"
+    );
+
+    assert_eq!(
+        error("{a: >\n  b}\n"),
+        "0:4@4 '>' cannot start a plain scalar in a flow collection; quote the text"
+    );
+}
+
 /// In block context a `,` cannot start a plain scalar.
 #[test]
 fn a_plain_scalar_cannot_start_with_a_comma() {

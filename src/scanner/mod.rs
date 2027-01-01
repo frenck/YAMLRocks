@@ -828,6 +828,10 @@ impl<'input> Scanner<'input> {
             // `@` and the backtick are reserved indicators in YAML: they cannot
             // start a plain scalar (they must be quoted), matching PyYAML.
             '@' | '`' => Err(reserved_indicator_error(ch, self.reader.span())),
+            // `|` and `>` open a block scalar, which a flow collection cannot
+            // hold, and no indicator starts a plain scalar. Read as text, a
+            // copy to a block collection would be a block scalar there.
+            '|' | '>' => Err(block_indicator_in_flow_error(ch, self.reader.span())),
             _ => self.flow_node(Self::fetch_plain_scalar),
         }
     }
@@ -2019,6 +2023,17 @@ impl std::error::Error for ScanError {}
 fn reserved_indicator_error(ch: char, span: Span) -> ScanError {
     ScanError::new(
         format!("'{ch}' is a reserved indicator and cannot start a plain scalar"),
+        span,
+    )
+}
+
+/// Build the error for a `|` or `>` found where a node of a flow collection
+/// would start. They open a block scalar, which a flow collection cannot hold,
+/// and the YAML spec lets no indicator start a plain scalar: a text that
+/// begins with one must be quoted.
+fn block_indicator_in_flow_error(ch: char, span: Span) -> ScanError {
+    ScanError::new(
+        format!("'{ch}' cannot start a plain scalar in a flow collection; quote the text"),
         span,
     )
 }

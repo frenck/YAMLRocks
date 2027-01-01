@@ -1592,11 +1592,17 @@ impl RoundTripEmitter {
 
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
-        // The comments below a text that did not change are where they were. A
-        // new text can be in any column but the first, so none goes deeper.
-        if place_modified(node) {
-            self.note_block_scalar(1);
-        }
+        // A text that did not change stands in the column it was loaded in,
+        // and a comment left of that ends it. The ones loaded below it are
+        // there, and one that an edit brings, with a document set over the
+        // next, may not go deeper. A new text can be in any column but the
+        // first.
+        let text_column = if place_modified(node) {
+            None
+        } else {
+            scalar.comments().raw.and_then(detected_block_indent)
+        };
+        self.note_block_scalar(text_column.map_or(1, |column| column.max(1)));
         // The text has the header it was loaded with, also below a comment an
         // edit set. A text restyled into a block has the source of a plain or
         // quoted one, which is no header to read.

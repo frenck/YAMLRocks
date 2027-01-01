@@ -348,3 +348,39 @@ def test_an_included_file_keeps_its_comments_above_a_marker(
 
     assert reemit.emit_from_tree(doc) == source
     assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        pytest.param(b"---\n|\n  t\n", id="literal"),
+        pytest.param(b"--- >\n  t\n  u\n", id="folded-on-the-marker-line"),
+        pytest.param(b"---\nk: |\n    t\n", id="nested-literal"),
+        pytest.param(b"---\nk:\n  m: |+\n    t\n\n", id="kept-line-breaks"),
+        pytest.param(b"---\n- |\n  t\n", id="list-item"),
+        pytest.param(b"---\n|2\n   t\n", id="indentation-indicator"),
+        pytest.param(b"---\nk: |\n \t\n    t\n", id="text-that-starts-with-a-tab"),
+    ],
+)
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(b"  # g\n---\na: 1\n", id="indented-comment"),
+        pytest.param(b"\n \n  # g\n---\na: 1\n", id="below-blank-lines"),
+        pytest.param(b"    # g\n---\n- 1\n", id="above-a-list"),
+        pytest.param(b"  # g\n---\n!t\na: 1\n", id="above-a-tagged-mapping"),
+    ],
+)
+def test_a_document_set_below_a_block_scalar_keeps_its_comment_out_of_the_text(
+    first: bytes, middle: bytes
+) -> None:
+    """A document set over the one below an unchanged block scalar brings its comment as a comment."""
+    doc = yamlrocks.loads(first + middle + b"---\nb: 1\n", option=RT)
+    text = doc.to_dict()[1]
+
+    doc[2] = doc[0].node
+
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        assert yamlrocks.loads_all(output) == doc.to_dict()
+        assert yamlrocks.loads_all(output)[1] == text
+        assert output.count(b"# g") == 2

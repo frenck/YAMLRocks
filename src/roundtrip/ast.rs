@@ -2030,36 +2030,35 @@ impl YamlNode {
     /// to the entry that takes its place, when it is among the entries
     /// `removed`. They open the collection (`[ # note`), and stay with it.
     ///
-    /// The entry that had them is the first one, or the first one behind
-    /// entries an edit added in front of it: those were written below the
-    /// comments. Whatever entry is first now gets them, also one an edit
-    /// added, where the next delete finds them. Without any entry left they go
-    /// with the removed one.
+    /// Whatever entry is first now gets them, also one an edit added. An
+    /// entry put in front of the first one took them over as well (see
+    /// [`take_over_opening_comments`]), so the first entry is always the one
+    /// that has them. Without any entry left they go with the removed one.
+    ///
+    /// [`take_over_opening_comments`]: Self::take_over_opening_comments
     fn hand_over_opening_comments(&mut self, removed: &mut [RemovedEntry]) {
-        // The entries `removed` are in the order they were written, so only
-        // the first of them can have been the first of the collection.
-        let Some(gone) = removed.iter_mut().min_by_key(|gone| gone.position) else {
+        let Some(gone) = removed.iter_mut().find(|gone| gone.position == 0) else {
             return;
         };
-        let only_added_in_front = (0..gone.position).all(|index| {
-            self.flow_entry_start(index)
-                .is_some_and(|entry| entry.is_added())
-        });
-        if !only_added_in_front {
-            return;
-        }
-
         let Some(heir) = self.flow_entry_start_mut(0) else {
             return;
         };
 
         let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
-        let mut opening = std::mem::take(gone.place_head_comments_mut());
+        heir.take_over_opening_comments(gone);
+    }
+
+    /// Take the comment lines above `first`, until now the first entry of a
+    /// flow collection, over for this node, which takes its place: a new
+    /// entry in front of it, or the next one when it is deleted. They go above
+    /// the ones this node has.
+    pub fn take_over_opening_comments(&mut self, first: &mut Self) {
+        let mut opening = std::mem::take(first.place_head_comments_mut());
         if opening.is_empty() {
             return;
         }
 
-        let kept = heir.place_head_comments_mut();
+        let kept = self.place_head_comments_mut();
         opening.append(kept);
         *kept = opening;
     }

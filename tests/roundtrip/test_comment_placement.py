@@ -2258,33 +2258,63 @@ def test_the_comments_that_open_a_flow_list_go_to_an_added_item(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected"),
+    ("source", "data", "expected"),
     [
         pytest.param(
             b"k: [ # c1\n  !include child.yaml, 2]\n",
-            b"k: [ # c1\n  2]\n",
+            {"k": ["v", 2]},
+            b"k: [\n    # c1\n    2\n  ]\n",
             id="deleted",
         ),
         pytest.param(
             b"k: [ # c1\n  1, !include child.yaml]\n",
-            b"k: [ # c1\n  !include child.yaml]\n",
+            {"k": [1, "v"]},
+            b"k: [\n    # c1\n    !include child.yaml\n  ]\n",
             id="next",
         ),
     ],
 )
 def test_the_comments_that_open_a_flow_list_stay_around_an_include(
-    tmp_path: pathlib.Path, source: bytes, expected: bytes
+    tmp_path: pathlib.Path, source: bytes, data: dict[str, Any], expected: bytes
 ) -> None:
     """An included item hands over and takes the comments of the file it is in."""
     (tmp_path / "child.yaml").write_bytes(b"# c9\nv\n")
-    doc = yamlrocks.loads(source, option=RT, root_path=tmp_path / "root.yaml")
+    doc = yamlrocks.loads(
+        source,
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+    assert doc.to_dict() == data
 
     del doc["k"][0]
 
-    assert doc.to_yaml() == expected
-    rebuilt = reemit.emit_from_tree(doc)
-    assert _comments_in(rebuilt) == [b"c1"]
-    assert b"!include child.yaml" in rebuilt or b"2" in rebuilt
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == expected
+
+
+def test_a_new_first_flow_item_goes_below_the_comments_that_open_its_list() -> None:
+    """A new first item takes the opening comments over, in place and rebuilt."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  # c2\n  1,\n  2\n  ]\nz: 1\n", lambda doc: doc["k"].insert(0, 9)
+    )
+
+    assert in_place == b"k: [ # c1\n  # c2\n  9,\n  1,\n  2\n  ]\nz: 1\n"
+    assert rebuilt == b"k: [\n    # c1\n    # c2\n    9,\n    1,\n    2\n  ]\nz: 1\n"
+
+
+def test_a_deleted_flow_item_behind_a_new_first_one_takes_its_comment_along() -> None:
+    """Only the first item's comments open the list, whatever was added in front."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(0, 9)
+        doc["k"].pop(1)
+        doc["k"].pop(1)
+
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  1,\n  # c2\n  2, 3]\nz: 1\n", edit
+    )
+
+    assert in_place == rebuilt == b"k: [\n    # c1\n    9,\n    3\n  ]\nz: 1\n"
 
 
 def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:

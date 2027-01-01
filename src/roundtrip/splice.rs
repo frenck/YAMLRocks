@@ -78,6 +78,14 @@ struct Entry<'a> {
     removed: bool,
 }
 
+/// Whether the comment lines above an item an edit added are in the source
+/// already, above the place it is written at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadInSource {
+    Yes,
+    No,
+}
+
 /// The comments of a deleted entry, and the text of its scalars.
 #[derive(Default)]
 struct OwnComments<'a> {
@@ -687,7 +695,16 @@ impl Splicer<'_> {
             let Some(index) = loaded_index[position] else {
                 let next = kept_after[position].map(|next| &items[next]);
                 let before = kept_before.map(|kept| &items[kept]);
-                self.write_flow_item(entry, before, next, stays_after[position], &layout)?;
+                // A new first item took over the comments that open the
+                // list, which the source has above it already.
+                let head = match position {
+                    0 if self.opens_with_comments_of(entry, &items, inner.start) => {
+                        HeadInSource::Yes
+                    }
+                    _ => HeadInSource::No,
+                };
+                let followed = stays_after[position];
+                self.write_flow_item(entry, before, next, followed, head, &layout)?;
                 continue;
             };
 
@@ -772,13 +789,15 @@ impl Splicer<'_> {
     /// Write `entry`, an item an edit added to a flow sequence laid out as
     /// `layout`, given the item that stays `before` it and the first one
     /// that stays after it, `next`, among those loaded with the list.
-    /// `followed` says that anything at all stays after it.
+    /// `followed` says that anything at all stays after it, and `head`
+    /// whether its comment lines are in the source above it already.
     fn write_flow_item(
         &mut self,
         entry: Entry<'_>,
         before: Option<&FlowItem>,
         next: Option<&FlowItem>,
         followed: bool,
+        head: HeadInSource,
         layout: &FlowLayout<'_>,
     ) -> Option<()> {
         let source = self.source;
@@ -792,7 +811,7 @@ impl Splicer<'_> {
                     (None, Some(next)) => line_start_of(source, next.start),
                     (None, None) => self.copied,
                 };
-                let text = self.flow_item_text(entry, indentation == 0)?;
+                let text = self.flow_item_text(entry, indentation == 0, head)?;
                 self.copy_up_to(at)?;
                 self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
@@ -815,7 +834,7 @@ impl Splicer<'_> {
                         .chars()
                         .next_back()
                         .is_none_or(|before| matches!(before, '\n' | '\r'));
-                    let text = self.flow_item_text(entry, opens_line)?;
+                    let text = self.flow_item_text(entry, opens_line, head)?;
                     if stands_behind_line_tab(source, next.start) {
                         return None;
                     }
@@ -827,7 +846,7 @@ impl Splicer<'_> {
                 // left out there.
                 None => {
                     let opens_line = layout.separator.ends_with(['\n', '\r']);
-                    let text = self.flow_item_text(entry, opens_line)?;
+                    let text = self.flow_item_text(entry, opens_line, head)?;
                     self.copy_up_to(self.copied.max(before?.end))?;
                     self.output.extend_from_slice(layout.separator.as_bytes());
                     self.output.extend_from_slice(&text);
@@ -893,7 +912,7 @@ impl Splicer<'_> {
             } else {
                 layout.separator
             };
-            let item = self.flow_item_text(*entry, ends_line(in_front))?;
+            let item = self.flow_item_text(*entry, ends_line(in_front), HeadInSource::No)?;
             self.room_for(&mut text, in_front.len() + item.len())?;
             text.extend_from_slice(in_front.as_bytes());
             text.extend_from_slice(&item);
@@ -923,31 +942,74 @@ impl Splicer<'_> {
     /// The text of `entry`, an item an edit added to a flow sequence, as
     /// written between its commas. `None` for one that would not fit within
     /// a line, or has comments of its own, which need lines of their own.
-    fn flow_item_text(&self, entry: Entry<'_>, opens_line: bool) -> Option<Vec<u8>> {
+    /// Comment lines above it that are in the source already (`head`) are
+    /// left out of the text.
+    fn flow_item_text(
+        &self,
+        entry: Entry<'_>,
+        opens_line: bool,
+        head: HeadInSource,
+    ) -> Option<Vec<u8>> {
         let comments = entry.node.comments();
         if entry.key.is_some()
-            || !comments.head.is_empty()
+            || (!comments.head.is_empty() && head == HeadInSource::No)
             || comments.inline.is_some()
             || !comments.foot.is_empty()
         {
             return None;
         }
 
+        let without_head;
+        let node = match comments.head.is_empty() {
+            true => entry.node,
+            false => {
+                let mut copy = entry.node.clone();
+                copy.set_head_comments(Vec::new());
+                without_head = copy;
+                &without_head
+            }
+        };
+
         // What opens with a document marker is written as if it opens a
         // line, which quotes it: where the item lands can differ from where
         // the source had its neighbours, once others were cut.
-        let mut text = self.emitted(emit::emit_flow_item(
-            entry.node,
-            self.null_style,
-            opens_line,
-        ))?;
+        let mut text = self.emitted(emit::emit_flow_item(node, self.null_style, opens_line))?;
         if !opens_line && has_marker_line(&text) {
-            text = self.emitted(emit::emit_flow_item(entry.node, self.null_style, true))?;
+            text = self.emitted(emit::emit_flow_item(node, self.null_style, true))?;
         }
         if has_marker_line(&text) {
             return None;
         }
         (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
+    }
+
+    /// Whether the comment lines above `entry`, an item an edit added in
+    /// front of a flow sequence, are the ones the source has between its
+    /// opening bracket, behind which `inner_start` is, and the first of
+    /// `items`: the comments that open the list, which a new first item takes
+    /// over. `false` for an item without any.
+    fn opens_with_comments_of(
+        &self,
+        entry: Entry<'_>,
+        items: &[FlowItem],
+        inner_start: usize,
+    ) -> bool {
+        let head = entry.node.comments().head;
+        let Some(first) = items.first() else {
+            return false;
+        };
+        if head.is_empty() {
+            return false;
+        }
+
+        // Only blanks and comments stand there.
+        let in_front = &self.source[inner_start..first.start];
+        let in_source = in_front
+            .split(['\n', '\r'])
+            .filter_map(|line| line.split_once('#'))
+            .map(|(_, text)| text.trim());
+
+        in_source.eq(head.iter().map(|comment| comment.text.trim()))
     }
 
     /// Where the items `loaded` of a flow sequence, those it was loaded with,

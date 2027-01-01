@@ -2215,6 +2215,78 @@ def test_the_comments_that_open_a_flow_collection_stay_with_it(
     assert _edit_both_ways(source, edit) == (in_place, rebuilt)
 
 
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda items: (
+                items.append(8),
+                items.append(9),
+                items.pop(0),
+                items.pop(0),
+            ),
+            [8, 9],
+            id="two-added-behind-it",
+        ),
+        pytest.param(
+            lambda items: (items.insert(1, 9), items.pop(0)),
+            [9, 2],
+            id="one-added-behind-it",
+        ),
+        pytest.param(
+            lambda items: (items.insert(1, 9), items.pop(0), items.pop(1)),
+            [9],
+            id="one-added-behind-it-and-the-next-deleted",
+        ),
+        pytest.param(
+            lambda items: (items.insert(0, 9), items.pop(1)),
+            [9, 2],
+            id="one-added-in-front-of-it",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_list_go_to_an_added_item(
+    edit: Callable[[Any], Any], expected: list[int]
+) -> None:
+    """An item an edit added takes the opening comments over when it is first."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  1,\n  2\n  ]\nz: 1\n", lambda doc: edit(doc["k"])
+    )
+
+    items = b"".join(b"    %d,\n" % item for item in expected)[:-2] + b"\n"
+    assert in_place == rebuilt == b"k: [\n    # c1\n" + items + b"  ]\nz: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  !include child.yaml, 2]\n",
+            b"k: [ # c1\n  2]\n",
+            id="deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1, !include child.yaml]\n",
+            b"k: [ # c1\n  !include child.yaml]\n",
+            id="next",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_list_stay_around_an_include(
+    tmp_path: pathlib.Path, source: bytes, expected: bytes
+) -> None:
+    """An included item hands over and takes the comments of the file it is in."""
+    (tmp_path / "child.yaml").write_bytes(b"# c9\nv\n")
+    doc = yamlrocks.loads(source, option=RT, root_path=tmp_path / "root.yaml")
+
+    del doc["k"][0]
+
+    assert doc.to_yaml() == expected
+    rebuilt = reemit.emit_from_tree(doc)
+    assert _comments_in(rebuilt) == [b"c1"]
+    assert b"!include child.yaml" in rebuilt or b"2" in rebuilt
+
+
 def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:
     """After the first item is deleted, the comments above it read from the next."""
     doc = yamlrocks.loads(b"k: [ # open\n  1,\n  # own\n  2\n  ]\n", option=RT)

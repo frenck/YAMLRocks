@@ -1592,11 +1592,17 @@ impl RoundTripEmitter {
 
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
-        // The comments below a text that did not change are where they were. A
-        // new text can be in any column but the first, so none goes deeper.
-        if place_modified(node) {
-            self.note_block_scalar(1);
-        }
+        // A text that did not change stands in the column it was loaded in,
+        // and a comment left of that ends it. The ones loaded below it are
+        // there, and one that an edit brings, with a document set over the
+        // next, may not go deeper. A new text can be in any column but the
+        // first.
+        let text_column = if place_modified(node) {
+            None
+        } else {
+            loaded_text_column(scalar)
+        };
+        self.note_block_scalar(text_column.map_or(1, |column| column.max(1)));
         // The text has the header it was loaded with, also below a comment an
         // edit set. A text restyled into a block has the source of a plain or
         // quoted one, which is no header to read.
@@ -2578,7 +2584,7 @@ impl RoundTripEmitter {
                             // A comment left of the text ends it, so only one
                             // at its column or further in would be read into it.
                             let floor = self.continuation_floor;
-                            let text_column = detected_block_indent(raw).unwrap_or(floor);
+                            let text_column = loaded_text_column(node).unwrap_or(floor);
                             self.note_block_scalar(text_column.max(floor));
                         }
                         if block && !raw.ends_with(['\n', '\r']) {
@@ -5339,6 +5345,45 @@ fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
         }
         output.push_str(line);
     }
+}
+
+/// The column the text of the block scalar `scalar` stands in, as it was
+/// loaded. `None` for a text without a line that holds more than spaces, which
+/// says nothing about it.
+fn loaded_text_column(scalar: &YamlNode) -> Option<usize> {
+    let raw = scalar.comments().raw?;
+    if let Some(column) = detected_block_indent(raw) {
+        return Some(column);
+    }
+
+    // An indentation indicator counts from the node around the text, which the
+    // source of the text does not show. Its first line that holds more than
+    // spaces does: it stands as far in as that line of the value, and the
+    // column of the text on top of that.
+    let YamlNodeKind::Scalar(value, _) = &scalar.kind else {
+        return None;
+    };
+    let (_, body) = raw.split_once(['\n', '\r'])?;
+    let written = leading_spaces_of_first_text_line(body)?;
+    let kept = leading_spaces_of_first_text_line(value)?;
+
+    written.checked_sub(kept)
+}
+
+/// The number of spaces that `text` has in front of its first line that holds
+/// more than spaces. It reads no further than the start of that line, however
+/// long the line is.
+fn leading_spaces_of_first_text_line(text: &str) -> Option<usize> {
+    let mut spaces = 0;
+
+    for byte in text.bytes() {
+        match byte {
+            b' ' => spaces += 1,
+            b'\n' | b'\r' => spaces = 0,
+            _ => return Some(spaces),
+        }
+    }
+    None
 }
 
 /// The column a reader detects a block scalar's indentation at, from its

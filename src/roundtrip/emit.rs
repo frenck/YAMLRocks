@@ -2526,7 +2526,11 @@ impl RoundTripEmitter {
                         }
                         if block {
                             self.block_scalar_end = Some(self.buf.len());
-                            self.note_block_scalar(self.continuation_floor);
+                            // A comment left of the text ends it, so only one
+                            // at its column or further in would be read into it.
+                            let floor = self.continuation_floor;
+                            let text_column = detected_block_indent(raw).unwrap_or(floor);
+                            self.note_block_scalar(text_column.max(floor));
                         }
                         if block && !raw.ends_with(['\n', '\r']) {
                             // Tracking this one replaces the previous one, so

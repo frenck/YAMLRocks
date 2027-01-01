@@ -540,3 +540,76 @@ def test_a_copied_block_scalar_does_not_read_on_into_the_lines_below(
 
     output = reemit.emit_both_ways(doc)
     assert yamlrocks.loads(output) == expected
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: |\n  t\n # c\nb: 1\n", id="literal"),
+        pytest.param(b"a: >\n  t\n  u\n\n # c\nb: 1\n", id="folded-above-a-blank-line"),
+        pytest.param(b"a: |-\n    t\n   # c\nb: 1\n", id="stripped-further-in"),
+        pytest.param(b"a: |+\n  t\n\n # c\nb: 1\n", id="kept-line-breaks"),
+        pytest.param(b"a: |\n\n  t\n # c\nb: 1\n", id="text-below-a-blank-line"),
+        pytest.param(b"a: |\n   t\n     deep\n  # c\nb: 1\n", id="deeper-last-line"),
+        pytest.param(b"a: |\n  t\n # c\n  # d\nb: 1\n", id="two-comment-lines"),
+        pytest.param(b"a: | # h\n  t\n # c\nb: 1\n", id="comment-on-the-header"),
+        pytest.param(b"a: |\n  t\n # c\n", id="at-the-end-of-the-file"),
+        pytest.param(b"- |\n  t\n # c\n- 2\n", id="in-a-list"),
+        pytest.param(b"k:\n  a: |\n      t\n   # c\n  b: 1\n", id="nested"),
+        pytest.param(b"k:\n  - |\n      t\n     # c\n  - 2\n", id="nested-list"),
+        pytest.param(b"- a: |\n      t\n   # c\n  b: 1\n", id="mapping-in-a-list"),
+    ],
+)
+def test_a_comment_left_of_a_text_keeps_its_column(
+    source: bytes, line_break: bytes
+) -> None:
+    """A comment line between the column of a block scalar and that of its text stays there on a rebuild."""
+    source = source.replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+    assert output == source
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: |2\n    t\n # c\nb: 1\n",
+            b"a: |2\n    t\n# c\nb: 1\n",
+            id="indentation-indicator",
+        ),
+        pytest.param(
+            b"a: |2\n\n # c\nb: 1\n",
+            b"a: |2\n\n# c\nb: 1\n",
+            id="indentation-indicator-without-text",
+        ),
+    ],
+)
+def test_a_comment_left_of_a_text_with_an_indicator_moves_out(
+    source: bytes, expected: bytes
+) -> None:
+    """Below a header with an indentation indicator, whose text column the header sets, the comment still moves out."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: |\n  t\n  # c\nb: 1\n", id="at-the-column-of-the-text"),
+        pytest.param(b"a: |\n  t\n    # c\nb: 1\n", id="further-in"),
+        pytest.param(b"a: |\n\n # c\nb: 1\n", id="first-line-of-the-text"),
+    ],
+)
+def test_a_comment_like_line_of_a_text_stays_text(source: bytes) -> None:
+    """A `#` line at the column of a block scalar's text or further in is text, and is written as such."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert "# c" in doc["a"]
+    assert reemit.emit_from_tree(doc) == source

@@ -687,9 +687,7 @@ impl<'input> Scanner<'input> {
             return;
         };
 
-        // A node waiting on this key is reported when the key is dropped for
-        // good; keep that error where it is instead of preempting it.
-        if self.unkeyed_node.is_some() || !self.implicit_key_too_long(key.span) {
+        if !self.implicit_key_too_long(key.span) {
             return;
         }
 
@@ -978,9 +976,12 @@ impl<'input> Scanner<'input> {
                     self.tab_before_token = false;
                     // A block simple key must complete on its own line; once the
                     // line ends with no `:`, it was an ordinary node.
-                    if self
-                        .simple_key
-                        .is_some_and(|key| key.span.line != self.reader.line())
+                    // A node waiting on that key is rejected here too, also
+                    // when the key was dropped before for its length.
+                    if self.unkeyed_node.is_some()
+                        || self
+                            .simple_key
+                            .is_some_and(|key| key.span.line != self.reader.line())
                     {
                         self.drop_simple_key()?;
                     }

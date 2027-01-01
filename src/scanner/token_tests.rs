@@ -3426,6 +3426,29 @@ fn a_value_at_its_mapping_key_indent_must_be_a_key() {
     }
 }
 
+/// A flow collection at the key's indent that grows past the key length limit
+/// gives its tokens away instead of holding them all until its line ends, and
+/// is still rejected there, as a value or as an overlong key.
+#[test]
+fn a_long_value_at_its_mapping_key_indent_is_not_buffered() {
+    let long = "x, ".repeat(5_000);
+
+    let input = format!("k:\n[{long}x]\n");
+    let mut scanner = Scanner::new(&input);
+    let mut most_queued = 0;
+    let rejected = loop {
+        match scanner.next_token() {
+            Ok(_) => most_queued = most_queued.max(scanner.tokens.len()),
+            Err(error) => break error,
+        }
+    };
+    assert!(most_queued < 2_000, "{most_queued} tokens queued");
+    assert!(rejected.message.starts_with("a value must be indented"));
+    assert_eq!((rejected.span.line, rejected.span.column), (1, 0));
+
+    assert!(error(&format!("k:\n[{long}x]: 1\n")).starts_with("1:0@3 an implicit"));
+}
+
 /// The same property rule holds for the node of a `?` and of a `-`.
 #[test]
 fn a_property_at_an_explicit_key_or_entry_must_start_a_key() {

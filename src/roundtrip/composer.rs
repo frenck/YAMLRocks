@@ -1309,12 +1309,36 @@ fn opening_blank_lines(
             if ends_in_comment(marker.line, context) {
                 return BlankRun::default();
             }
-            marker.line + 1
+            marker.line + 1 + property_lines_behind_marker(root, marker.line)
         }
         None if extent.opens_stream => 0,
         None => return BlankRun::default(),
     };
     blank_run_from(first_line, root.span.line, context, state)
+}
+
+/// How many lines below the `---` on `marker_line` the anchor and tag of the
+/// block collection `root` go on for, when they start behind that `---`:
+///
+/// ```yaml
+/// --- &a
+///
+/// !t
+/// key: value
+/// ```
+///
+/// The blank lines between them are in [`YamlNode::properties_text`], so the
+/// document opens below the last of the two.
+fn property_lines_behind_marker(root: &YamlNode, marker_line: u32) -> u32 {
+    let Some(text) = root.properties_text() else {
+        return 0;
+    };
+    let starts_behind_marker = first_line_of(root, root.span.line) == marker_line;
+    if !root.is_filled_block_collection() || !starts_behind_marker {
+        return 0;
+    }
+
+    count_line_breaks(text)
 }
 
 /// Whether the document root `node` is an anchor or a tag without content.
@@ -1367,7 +1391,9 @@ fn record_opening_blank_lines(
         behind.part == MarkerLinePart::Properties
             || (behind.part == MarkerLinePart::Content && is_empty_root(node))
     });
-    if let Some(marker) = extent.marker.filter(|_| ends_in_properties) {
+    // On lines of their own, they have those blanks with them.
+    let ends_marker_line = ends_in_properties && !node.properties_break_line();
+    if let Some(marker) = extent.marker.filter(|_| ends_marker_line) {
         if !ends_in_comment(marker.line, context) {
             let blanks = state.copy_blanks(blanks_ending(marker.line, context));
             node.set_blanks_behind_properties(blanks);
@@ -1429,6 +1455,22 @@ fn blank_run_above(line: u32, context: &CommentContext<'_>, state: &mut WalkStat
     match first_line {
         Some(first_line) => state.copy_blank_lines(first_line..line, context),
         None => BlankRun::default(),
+    }
+}
+
+/// The line `node` starts on with its anchor and tag, when the content starts
+/// on `line` and [`YamlNode::properties_text`] has the lines in between. Just
+/// `line` for any other node.
+fn first_line_of(node: &YamlNode, line: u32) -> u32 {
+    let Some(text) = node.properties_text().filter(|text| text.contains('\n')) else {
+        return line;
+    };
+
+    // That text does not always reach up to the content. It has both an anchor
+    // and a tag then, and a tagged node knows where it starts.
+    match node.tagged_start() {
+        Some(start) => start.line,
+        None => line - count_line_breaks(text),
     }
 }
 
@@ -2406,7 +2448,7 @@ fn record_blank_lines(
             .comments
             .get(state.cursor)
             .map_or(line, |comment| comment.span.line);
-        let entry_start = line
+        let entry_start = first_line_of(node, line)
             .min(first_comment_line)
             .min(introducer_line.unwrap_or(line));
         node.set_blank_before(blanks_between(prev, entry_start, context, state));
@@ -2633,6 +2675,142 @@ fn open_their_line(properties_start: usize, input: &str) -> bool {
     before.is_empty() || before.ends_with(['\n', '\r'])
 }
 
+/// Where a node with an anchor or a tag is written.
+struct PropertiesPlace {
+    /// The lowest column a line of the node can start in. See
+    /// [`Composer::line_floor`].
+    line_floor: u32,
+    /// Whether that is inside a flow collection.
+    in_flow: bool,
+    /// See [`Composer::behind_indicator`].
+    behind_indicator: bool,
+    /// Whether the node holds nothing but its anchor and tag.
+    empty: bool,
+}
+
+/// Record how the source lays out the anchor and tag of `node`: where they
+/// start, in which order, and what parts them from each other and the value.
+///
+/// Kept out of line: the frame of its caller is on the stack once per level of
+/// nesting.
+#[inline(never)]
+fn record_properties_layout(
+    node: &mut YamlNode,
+    properties: &Properties,
+    place: &PropertiesPlace,
+    input: &str,
+) -> Result<(), OutOfMemory> {
+    let span = properties.span;
+    if properties.tag.is_some() {
+        node.set_tagged_at(span);
+    }
+    let opens_line = open_their_line(span.offset, input);
+    node.set_properties_below_introducer(opens_line);
+    if opens_line {
+        let offset = i64::from(span.column) - i64::from(node.span.column);
+        node.set_properties_offset(offset);
+        record_line_start(node, span.offset, input)?;
+    }
+
+    let range = span.offset..properties.end.offset;
+    let over_lines = properties_over_lines(node, range.clone(), opens_line, place, input)?;
+    let breaks_line = over_lines.is_some();
+    if let Some(text) = over_lines {
+        node.set_properties_text(text);
+    } else {
+        let (tag, anchor) = (properties.tag.as_deref(), properties.anchor.as_deref());
+        if let Some(text) = properties_text(input, range.clone(), tag, anchor) {
+            node.set_properties_text(fallible::copy_text(text)?.into_boxed_str());
+        }
+    }
+
+    // That text has the blanks in front of a value that goes on behind them.
+    let ends_line = if breaks_line {
+        !node.value_follows_properties()
+    } else {
+        opens_line && (place.empty || node.is_filled_block_collection())
+    };
+    if ends_line {
+        let blanks = if breaks_line {
+            blanks_through_line_end(range.end, input)
+        } else {
+            blanks_behind_properties(span.offset, input)
+        };
+        let blanks = fallible::copy_text(blanks)?;
+        node.set_blanks_behind_properties(blanks.into_boxed_str());
+    }
+    Ok(())
+}
+
+/// The anchor and tag at `properties` in `input`, with the blanks up to the
+/// value of `node`, when a line break stands between any of these that the
+/// emitter does not write itself. See [`YamlNode::properties_text`].
+///
+/// A value on the line below a `key: &a` has its place recorded already (see
+/// [`YamlNode::starts_below_introducer`]), and so has a block collection, which
+/// always starts on a line below. A comment in front of the value goes above it,
+/// below the anchor and tag when those start behind the `key:`. It goes above
+/// ones with lines of their own, which are not kept then.
+fn properties_over_lines(
+    node: &YamlNode,
+    properties: std::ops::Range<usize>,
+    opens_line: bool,
+    place: &PropertiesPlace,
+    input: &str,
+) -> Result<Option<Box<str>>, OutOfMemory> {
+    let is_blank = |character: char| matches!(character, ' ' | '\t' | '\n' | '\r');
+    let breaks_line = |text: &str| text.contains(['\n', '\r']);
+
+    let written = &input[properties.clone()];
+    let first_end = written.find(is_blank).unwrap_or(written.len());
+    let (first, behind_first) = written.split_at(first_end);
+    let second = behind_first.trim_start_matches(is_blank);
+    let between = &behind_first[..behind_first.len() - second.len()];
+    let is_apart = breaks_line(between);
+    if second.contains(is_blank) {
+        return Ok(None);
+    }
+
+    // An empty node has nothing to part them from.
+    let behind = if place.empty {
+        ""
+    } else {
+        &input[properties.end..]
+    };
+    let value = behind.trim_start_matches(is_blank);
+    let has_comment = value.starts_with('#');
+    if has_comment && (opens_line || place.in_flow) {
+        return Ok(None);
+    }
+    let in_front_of_value = if has_comment || node.is_filled_block_collection() {
+        ""
+    } else {
+        &behind[..behind.len() - value.len()]
+    };
+
+    // The content of a document below a `--- &a` is written in the first
+    // column, so only one further in has something to keep.
+    let is_root = place.line_floor == 0;
+    let is_further_in = is_root && in_front_of_value.ends_with([' ', '\t']);
+    let has_place_of_its_own =
+        opens_line || place.in_flow || place.behind_indicator || is_further_in;
+    let value_is_apart = breaks_line(in_front_of_value) && has_place_of_its_own;
+    if !is_apart && !value_is_apart {
+        return Ok(None);
+    }
+
+    let mut text = fallible::copy_text(first)?;
+    for (blanks, token) in [(between, second), (in_front_of_value, "")] {
+        let blanks = FlowText {
+            text: blanks,
+            holds_comment: false,
+        };
+        fallible::push_text(&mut text, &blanks.recorded(place.line_floor as usize)?)?;
+        fallible::push_text(&mut text, token)?;
+    }
+    Ok(Some(text.into_boxed_str()))
+}
+
 /// The anchor and tag at `properties` in `input` as written, with the blanks
 /// up to a value on their line, when the emitter would write them another
 /// way: tag first, a space apart, and a space from the value.
@@ -2647,7 +2825,7 @@ fn properties_text<'input>(
     anchor: Option<&str>,
 ) -> Option<&'input str> {
     let written = input.get(properties.clone())?;
-    // Ones on two lines have no such layout: the emitter writes them on one.
+    // Ones on two lines have [`properties_over_lines`] for that.
     if written.contains(['\n', '\r']) {
         return None;
     }
@@ -2835,8 +3013,21 @@ fn visit_for_comments_inner(
         let first_comment_line = context.comments[state.cursor].span.line;
         let marker_column =
             marker_above(node, !is_value, intro, first_comment_line, context, state);
+        // The ones above an anchor or a tag on a line of its own line up with
+        // that. Below one on the line of a key or a dash, and in a block
+        // collection, they line up with the content.
+        let first_line = first_line_of(node, line);
+        let is_above = match intro {
+            Intro::None => first_comment_line < first_line,
+            Intro::AfterKey(..) | Intro::AfterDash(_) => node.properties_below_introducer(),
+        };
+        let first_line = if is_above && !is_block_collection(node) {
+            first_line
+        } else {
+            line
+        };
         let columns = head_columns(
-            (line, column),
+            (first_line, column),
             marker_column,
             is_value && is_block_collection(node),
             first_comment_line,
@@ -3781,6 +3972,11 @@ struct Composer<'input> {
     /// around it, or 0 without one. The emitter calls it the continuation
     /// floor.
     line_floor: u32,
+    /// Whether the composer is inside a flow collection.
+    in_flow: bool,
+    /// Whether the node composed next is an explicit block key or the value of
+    /// one, which stands behind a `?` or a `:` of its own.
+    behind_indicator: bool,
 }
 
 impl<'input> Composer<'input> {
@@ -3797,6 +3993,8 @@ impl<'input> Composer<'input> {
             parser,
             peeked: None,
             line_floor: 0,
+            in_flow: false,
+            behind_indicator: false,
             state: ComposeState::new(input, data)?,
         })
     }
@@ -3996,6 +4194,7 @@ impl<'input> Composer<'input> {
         let span = event.span;
         let event_end = event.end_offset;
         let empty = is_empty_node(&event);
+        let behind_indicator = std::mem::take(&mut self.behind_indicator);
 
         let (properties, mut node, end) = match event.kind {
             EventKind::Scalar {
@@ -4025,7 +4224,9 @@ impl<'input> Composer<'input> {
                 if !flow {
                     self.line_floor = span.column + 1;
                 }
+                let outer_flow = std::mem::replace(&mut self.in_flow, flow);
                 let (pairs, end) = self.compose_mapping(flow, span.column)?;
+                self.in_flow = outer_flow;
                 self.line_floor = outer_floor;
 
                 let mut node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
@@ -4040,7 +4241,9 @@ impl<'input> Composer<'input> {
                 properties, flow, ..
             } => {
                 let outer_floor = self.line_floor;
+                let outer_flow = std::mem::replace(&mut self.in_flow, flow);
                 let (items, end) = self.compose_sequence(flow)?;
+                self.in_flow = outer_flow;
                 self.line_floor = outer_floor;
 
                 let mut node = YamlNode::new(YamlNodeKind::Sequence(items), span)
@@ -4066,37 +4269,14 @@ impl<'input> Composer<'input> {
 
         let (anchor, tag) = match properties {
             Some(properties) => {
-                let Properties {
-                    anchor,
-                    tag,
-                    span,
-                    end: properties_end,
-                } = *properties;
-                if tag.is_some() {
-                    node.set_tagged_at(span);
-                }
-                let written = properties_text(
-                    self.state.input,
-                    span.offset..properties_end.offset,
-                    tag.as_deref(),
-                    anchor.as_deref(),
-                );
-                if let Some(written) = written {
-                    node.set_properties_text(fallible::copy_text(written)?.into_boxed_str());
-                }
-                let on_own_line = open_their_line(span.offset, self.state.input);
-                node.set_properties_below_introducer(on_own_line);
-                if on_own_line {
-                    let offset = i64::from(span.column) - i64::from(node.span.column);
-                    node.set_properties_offset(offset);
-                    record_line_start(&mut node, span.offset, self.state.input)?;
-                }
-                if on_own_line && (empty || node.is_filled_block_collection()) {
-                    let blanks = blanks_behind_properties(span.offset, self.state.input);
-                    let blanks = fallible::copy_text(blanks)?;
-                    node.set_blanks_behind_properties(blanks.into_boxed_str());
-                }
-                (anchor, tag)
+                let place = PropertiesPlace {
+                    line_floor: self.line_floor,
+                    in_flow: self.in_flow,
+                    behind_indicator,
+                    empty,
+                };
+                record_properties_layout(&mut node, &properties, &place, self.state.input)?;
+                (properties.anchor, properties.tag)
             }
             None => (None, None),
         };
@@ -4150,6 +4330,7 @@ impl<'input> Composer<'input> {
                     YamlNode::new(YamlNodeKind::Null, key_event.span)
                 }
             } else {
+                self.behind_indicator = !flow && explicit.is_some();
                 self.compose_node(key_event)?
             };
             // Remember an author-written `?` so re-emission after an edit keeps
@@ -4185,6 +4366,7 @@ impl<'input> Composer<'input> {
                 };
                 YamlNode::new(YamlNodeKind::Null, span)
             } else {
+                self.behind_indicator = !flow && explicit.is_some();
                 self.compose_node(value_event)?
             };
             record_indentation(&mut value, column, self.state.input);
@@ -4462,8 +4644,8 @@ fn record_flow_blanks(
     Ok(())
 }
 
-/// What stands between two parts of a flow collection in the source: spaces,
-/// tabs, line breaks and comments.
+/// What stands between two parts of a flow collection, or around an anchor or
+/// a tag, in the source: spaces, tabs, line breaks and comments.
 #[derive(Clone, Copy)]
 struct FlowText<'a> {
     text: &'a str,
@@ -4475,8 +4657,8 @@ impl FlowText<'_> {
         self.text.contains(['\n', '\r'])
     }
 
-    /// This text the way a node holds it, in a collection whose lines can
-    /// start at `line_floor`: with a `\n` for every line break, the
+    /// This text the way a node holds it, where lines can start at
+    /// `line_floor`: with a `\n` for every line break, the
     /// indentation behind the last one counted from there, and no comments.
     ///
     /// A line indented less has tabs for the rest, which are no indentation.

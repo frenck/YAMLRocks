@@ -1758,6 +1758,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
   file that lines its colons up
 - The order of an anchor and a tag (`&a !t`) and the spaces around them
   (`key:  !t  value`)
+- An anchor and a tag on lines of their own (`key: &name`, with `!config` on the
+  line below), and a value on the line below them. They keep their lines when
+  you rename the anchor, set another tag or replace the value. A copy writes
+  them on one line. So does a comment you set behind the key of a mapping or
+  list, and a comment between the anchor, the tag and the value can do the same.
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
 - The escapes of a double-quoted text (`"\u00C4"`, `"\x41"`), as they are
   written

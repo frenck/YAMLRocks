@@ -687,8 +687,44 @@ impl YamlNode {
     /// apart (`!t  &a`), or further from the value on their line (`!t  value`,
     /// with those blanks at the end). At most one of each, with the names the
     /// source had: the emitter writes the ones the node has now in their place.
+    ///
+    /// They can be on lines of their own, also apart from the value:
+    ///
+    /// ```yaml
+    /// key: &a
+    ///   !t
+    ///   value
+    /// ```
+    ///
+    /// Every line break is a `\n` here, and the indentation behind one counts
+    /// from the lowest column a line can start in there: one past that of the
+    /// entry, or 0 in the root of a document.
     pub fn properties_text(&self) -> Option<&str> {
         self.extras.as_ref()?.properties_text.as_deref()
+    }
+
+    /// Whether the [`properties_text`](Self::properties_text) of this node goes
+    /// over more than one line.
+    pub fn properties_break_line(&self) -> bool {
+        self.properties_text()
+            .is_some_and(|text| text.contains('\n'))
+    }
+
+    /// Whether the [`properties_text`](Self::properties_text) of this node goes
+    /// over more than one line, up to its value.
+    pub fn value_follows_properties(&self) -> bool {
+        self.properties_break_line()
+            && self
+                .properties_text()
+                .is_some_and(|text| text.ends_with([' ', '\t', '\n']))
+    }
+
+    /// Forget how the source lays out the anchor and tag of this node. See
+    /// [`properties_text`](Self::properties_text).
+    pub fn forget_properties_text(&mut self) {
+        if let Some(extras) = &mut self.extras {
+            extras.properties_text = None;
+        }
     }
 
     /// This node under the tag of `original`, which it is a copy of.

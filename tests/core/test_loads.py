@@ -375,6 +375,55 @@ def test_reserved_indicator_in_flow_context(ch):
         yamlrocks.loads(f"[{ch}foo]\n".encode())
 
 
+@pytest.mark.parametrize("ch", ["|", ">"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("[{ch}text]\n", id="in-a-flow-list"),
+        pytest.param("[{ch}]\n", id="alone"),
+        pytest.param("[a, {ch}text]\n", id="second-item"),
+        pytest.param("{{key: {ch}text}}\n", id="flow-mapping-value"),
+        pytest.param("{{{ch}key: 1}}\n", id="flow-mapping-key"),
+        pytest.param("key: [{ch}\n    text, 5]\n", id="with-text-on-the-next-line"),
+    ],
+)
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+def test_block_scalar_indicator_cannot_start_a_text_in_a_flow_collection(
+    ch, source, option
+):
+    """`|` and `>` open a block scalar, so unquoted they start no text in a flow collection."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksParseError, match="cannot start a plain scalar in a flow"
+    ):
+        yamlrocks.loads(source.format(ch=ch).encode(), option=option)
+
+
+def test_block_scalar_indicator_in_flow_is_fine_quoted_or_inside_a_text():
+    """Quoted, or past the first character, `|` and `>` are text in a flow collection."""
+    assert yamlrocks.loads(b"['|a', \">\", a|b, a>b, a |, ->]") == [
+        "|a",
+        ">",
+        "a|b",
+        "a>b",
+        "a |",
+        "->",
+    ]
+
+
+def test_a_copied_flow_text_reads_back_in_a_block_collection():
+    """A text copied out of a flow list to a key stays that text, not a block scalar."""
+    doc = yamlrocks.loads(b"z: ['|', a\n    b]\n", option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc["first"] = doc.node["z"][0]
+    doc["second"] = doc.node["z"][1]
+
+    assert yamlrocks.loads(doc.to_yaml()) == {
+        "z": ["|", "a b"],
+        "first": "|",
+        "second": "a b",
+    }
+
+
 def test_reserved_indicator_allowed_mid_scalar_and_quoted():
     """`@`/backtick are fine inside a scalar or when quoted."""
     assert yamlrocks.loads(b"email: foo@bar.com") == {"email": "foo@bar.com"}

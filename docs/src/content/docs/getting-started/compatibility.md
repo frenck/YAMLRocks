@@ -103,6 +103,7 @@ testing before 1.0.
 | Multi-line quoted scalar continuations at the block indent         | Rejects as invalid YAML               | Indent continuation lines past the parent block.                        |
 | Flow collection content not indented past the surrounding block    | Accepted under `OPT_PYYAML_COMPAT`    | Strict mode rejects it; re-indent the collection or use block style.    |
 | Block scalar `\|` or `>` on its own line, in the column of its key | Accepted, like PyYAML                 | Not valid by the spec; indent the `\|` or `>` past the key.             |
+| Unquoted `\|` or `>` starting a text in a flow collection          | Rejects as invalid YAML, like PyYAML  | Quote the text: `['\|x']`.                                              |
 | Template files with `.yaml` extension                              | Not standalone YAML                   | Render with the owning tool first, or exclude from parser-level checks. |
 | Unknown application tags                                           | Preserved or passed through by opt-in | Register handlers only for tags the application wants to interpret.     |
 

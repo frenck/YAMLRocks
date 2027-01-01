@@ -722,9 +722,13 @@ impl Splicer<'_> {
                 };
                 // An item on a line with others, with one that stays behind
                 // it, can have comment lines above it that are not in that
-                // cut, but go with it.
+                // cut, but go with it: those lines are cut out as well.
                 if layout.indentation.is_none() && kept_after[position].is_some() {
-                    self.leaves_no_comment_lines_of_item(&items, index)?;
+                    let above = self.comment_lines_above_item(&items, index)?;
+                    if !above.is_empty() {
+                        self.holds_only_comments_of(above.clone(), entry)?;
+                        self.skip(above)?;
+                    }
                 }
                 // The comments above the first item stay, unless an edit took
                 // them off it.
@@ -982,22 +986,33 @@ impl Splicer<'_> {
         (skip_flow_blanks(source, at) == inner.end).then_some(items)
     }
 
-    /// Whether no comment line that goes with the deleted item at `index` of
-    /// `items` stays behind, for a list with items that share a line and an
-    /// item that stays behind this one. The comment behind it is cut out with
-    /// it, but those on the lines above it are not.
-    fn leaves_no_comment_lines_of_item(&self, items: &[FlowItem], index: usize) -> Option<()> {
+    /// The comment lines above the deleted item at `index` of `items`, which
+    /// go with it, for a list with items that share a line and an item that
+    /// stays behind this one: from the first of those lines up to the line of
+    /// the item. Empty without any, and for the first item, whose comments
+    /// open the list.
+    fn comment_lines_above_item(&self, items: &[FlowItem], index: usize) -> Option<Range<usize>> {
+        let item = &items[index];
         let Some(before) = index.checked_sub(1).map(|before| &items[before]) else {
-            return Some(());
+            return Some(item.start..item.start);
         };
 
         // Only the gap between the two is looked at: a list on one long line
         // has none of these, and is not read to its end for every item.
         let tail = before.comma.map_or(before.end, |comma| comma + 1);
-        let gap = self.source.get(tail..items[index].start)?;
+        let gap = self.source.get(tail..item.start)?;
         let above = &gap[first_line(gap).len()..];
+        if !above.contains('#') {
+            return Some(item.start..item.start);
+        }
 
-        (!above.contains('#')).then_some(())
+        let line_break = match above.starts_with("\r\n") {
+            true => 2,
+            false => 1,
+        };
+        let first_line_above = item.start - above.len() + line_break;
+
+        Some(first_line_above..line_start_of(self.source, item.start))
     }
 
     /// Where the cut of `item`, the last item of a flow sequence with items
@@ -3573,7 +3588,9 @@ impl Splicer<'_> {
             };
             // A copied block scalar can bring one behind its header.
             let mut behind_header = node.comments().head_behind_header();
-            if behind_header.any(|comment| !commented_line.ends_with(comment.text.trim())) {
+            let kept = comment_at_end_of(commented_line)
+                .map(|(_, comment)| CommentText::split(comment).text);
+            if behind_header.any(|comment| kept != Some(&*comment.text)) {
                 return None;
             }
             keep_comment_of(commented_line, &mut entry)?;
@@ -3845,14 +3862,9 @@ impl Splicer<'_> {
 /// is added. `None` when there is another comment already: the two were on
 /// lines of their own, and only one place is left.
 fn keep_comment_of(line: &str, node: &mut YamlNode) -> Option<()> {
-    // An anchor or a tag can hold a `#`: only one behind a blank opens a
-    // comment.
-    let opens_comment = |at: &usize| line[..*at].ends_with([' ', '\t']);
-    let mut signs = line.match_indices('#').map(|(at, _)| at);
-    let Some(at) = signs.find(opens_comment) else {
+    let Some((before, comment)) = comment_at_end_of(line) else {
         return Some(());
     };
-    let (before, comment) = (&line[..at], &line[at + 1..]);
 
     let comment = CommentText::split(comment);
     if let Some(kept) = node.comments().inline {
@@ -3863,6 +3875,18 @@ fn keep_comment_of(line: &str, node: &mut YamlNode) -> Option<()> {
     node.set_inline_unspaced(comment.unspaced);
     node.set_blanks_behind_inline(comment.line_end_blanks.into());
     Some(())
+}
+
+/// The comment at the end of `line`, as what stands in front of its `#` and
+/// what stands behind it.
+fn comment_at_end_of(line: &str) -> Option<(&str, &str)> {
+    // An anchor or a tag can hold a `#`: only one behind a blank opens a
+    // comment.
+    let opens_comment = |at: &usize| line[..*at].ends_with([' ', '\t']);
+    let mut signs = line.match_indices('#').map(|(at, _)| at);
+    let at = signs.find(opens_comment)?;
+
+    Some((&line[..at], &line[at + 1..]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

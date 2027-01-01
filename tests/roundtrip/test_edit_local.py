@@ -2609,6 +2609,58 @@ def test_the_comments_that_open_a_flow_list_stay(
 
 
 @pytest.mark.parametrize(
+    ("source", "deleted", "expected"),
+    [
+        pytest.param(
+            b"k: [1, 2,\n  # gone\n  3, 4]\n",
+            (2,),
+            b"k: [1, 2,\n  4]\n",
+            id="the-item-alone",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1, 2,\n  # gone\n  3, 4]\n",
+            (2, 0),
+            b"k: [ # c1\n  2,\n  4]\n",
+            id="with-the-first-item",
+        ),
+        pytest.param(
+            b"k: [1, 2,\n  # gone\n\n  # more\n  3,\n  4]\n",
+            (2,),
+            b"k: [1, 2,\n  4]\n",
+            id="several-lines",
+        ),
+        pytest.param(
+            b"k: [1, 2,\r\n  # gone\r\n  3, 4]\r\n",
+            (2,),
+            b"k: [1, 2,\r\n  4]\r\n",
+            id="crlf",
+        ),
+    ],
+)
+def test_the_comment_lines_above_a_deleted_flow_item_go_with_it(
+    source: bytes, deleted: tuple[int, ...], expected: bytes
+) -> None:
+    """Deleting a flow item takes its comment lines along, and no other comment."""
+    doc = edits.load(source)
+    for index in deleted:
+        doc["k"].pop(index)
+    output = doc.to_yaml()
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_a_copied_header_comment_is_kept_next_to_one_that_ends_alike() -> None:
+    """A copied block scalar keeps the comment behind its header next to another."""
+    doc = edits.load(
+        b"k: # source\n  | # note\n  t\nq:\n-\n  # before\n  2 # long note\n- 3\n"
+    )
+    doc["q"][0] = doc.node["k"]
+    output = doc.to_yaml()
+    assert output.count(b"note") == 3
+    assert yamlrocks.loads(output) == doc.to_dict() == {"k": "t\n", "q": ["t\n", 3]}
+
+
+@pytest.mark.parametrize(
     ("source", "expected"),
     [
         pytest.param(b"[a, b]\n", b"[c, a, b, d]\n", id="on-one-line"),

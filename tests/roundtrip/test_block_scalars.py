@@ -560,7 +560,7 @@ def test_a_copied_block_scalar_does_not_read_on_into_the_lines_below(
         pytest.param(b"k:\n  - |\n      t\n     # c\n  - 2\n", id="nested-list"),
         pytest.param(b"- a: |\n      t\n   # c\n  b: 1\n", id="mapping-in-a-list"),
         pytest.param(b"a: |2\n    t\n # c\nb: 1\n", id="indentation-indicator"),
-        pytest.param(b"k:\n  a: >1-\n     t\n   # c\nb: 1\n", id="nested-indicator"),
+        pytest.param(b"k:\n  a: >2-\n     t\n   # c\n  b: 1\n", id="nested-indicator"),
     ],
 )
 def test_a_comment_left_of_a_text_keeps_its_column(
@@ -570,6 +570,7 @@ def test_a_comment_left_of_a_text_keeps_its_column(
     source = source.replace(b"\n", line_break)
     doc = yamlrocks.loads(source, option=RT)
 
+    assert "# c" not in repr(doc.to_dict())
     output = reemit.emit_from_tree(doc)
     assert output == source
     assert yamlrocks.loads(output) == doc.to_dict()

@@ -2529,7 +2529,7 @@ impl RoundTripEmitter {
                             // A comment left of the text ends it, so only one
                             // at its column or further in would be read into it.
                             let floor = self.continuation_floor;
-                            let text_column = replayed_text_column(raw).unwrap_or(floor);
+                            let text_column = detected_block_indent(raw).unwrap_or(floor);
                             self.note_block_scalar(text_column.max(floor));
                         }
                         if block && !raw.ends_with(['\n', '\r']) {
@@ -5033,25 +5033,6 @@ pub(super) fn push_comment(output: &mut Output, comment: CommentText<'_>) {
     output.extend_from_slice(comment.sign().as_bytes());
     output.extend_from_slice(comment.text.as_bytes());
     output.extend_from_slice(comment.line_end_blanks.as_bytes());
-}
-
-/// The column the text of the block scalar source `raw` stands in, which a
-/// comment left of it ends: that of its first line that is not blank. `None`
-/// for a text without such a line, which reads on into any line further in
-/// than its key or dash, and for one with an indentation indicator, whose
-/// first line can be further in than its text starts.
-fn replayed_text_column(raw: &str) -> Option<usize> {
-    let header_end = raw.find(['\n', '\r'])?;
-    let (header, body) = raw.split_at(header_end);
-
-    let indicators = header.split('#').next().unwrap_or(header);
-    if indicators.bytes().any(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-
-    body.split(['\n', '\r'])
-        .find(|line| !line.trim_matches([' ', '\t']).is_empty())
-        .map(|line| line.len() - line.trim_start_matches(' ').len())
 }
 
 /// The comment `key`, of a block mapping, holds as its inline one, which has

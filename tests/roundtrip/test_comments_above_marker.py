@@ -192,6 +192,12 @@ def test_edits_leave_comments_above_a_marker(
             b"a:\n  b: |\n    t\n   # c\n---\nc: 1\n",
             id="scalar-that-ends-a-block",
         ),
+        # A line of a space and a tab is text, and sets the column of the text.
+        pytest.param(
+            b"a: |\n \t\n    deep\n---\nb: 1\n  # c\n---\nc: 1\n",
+            b"a: |\n \t\n    deep\n# c\n---\nc: 1\n",
+            id="text-that-starts-with-a-line-of-a-tab",
+        ),
         pytest.param(
             b"---\n|\nt\n---\nb: 1\n# c\n---\nc: 1\n",
             b"---\n|\nt\n...\n# c\n---\nc: 1\n",

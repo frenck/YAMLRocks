@@ -385,3 +385,22 @@ def test_a_copy_of_a_mapping_with_an_include_behind_a_tab(tmp_path: Any) -> None
 
     expected = source + b"t:\n  k: !include part.yaml # c\n"
     assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_copied_include_leaves_the_tab_inside_the_included_file(
+    tmp_path: Any,
+) -> None:
+    """A copy of an include directive writes the same edit to the included file as the original does."""
+    part = tmp_path / "part.yaml"
+    part.write_bytes(b"{x: 1}\t# c\n")
+    main = tmp_path / "main.yaml"
+    main.write_bytes(b"a: !include part.yaml\nz: 1\n")
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+
+    doc["t"] = doc.node["a"]
+    doc["a"]["y"] = 2
+    doc["t"]["y"] = 2
+    doc.save()
+
+    assert part.read_bytes() == b"{x: 1, y: 2}\t# c\n"
+    assert main.read_bytes() == b"a: !include part.yaml\nz: 1\nt: !include part.yaml\n"

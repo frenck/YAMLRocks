@@ -126,6 +126,8 @@ fn write_in_block(node: &mut YamlNode, is_root: bool) {
     node.set_blanks_behind_value(Box::default());
     node.set_starts_below_introducer(false);
     node.value_pad = 0;
+    node.set_blanks_before_value(Box::default());
+    node.set_blanks_at_line_start(Box::default());
 
     let mut foot = node.take_foot_comments();
     for comment in &mut foot {
@@ -200,6 +202,7 @@ fn move_inline_comment_above(node: &mut YamlNode) {
         line.unspaced = std::mem::take(&mut comments.inline_unspaced);
         line.line_end_blanks = std::mem::take(&mut comments.blanks_behind_inline);
         comments.inline_spaces = 0;
+        comments.blanks_before_inline = Box::default();
         comments.head.push(line);
     }
     node.set_comments(comments);

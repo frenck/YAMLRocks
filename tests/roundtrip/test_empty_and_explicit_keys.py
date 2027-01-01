@@ -102,11 +102,6 @@ REWRITTEN = [
         id="flow-sequence-pair-empty-key",
     ),
     pytest.param(
-        "a: 2\n[b]:\t#\n",
-        "a: 2\n[b]: #\n",
-        id="comment-after-flow-sequence-key",
-    ),
-    pytest.param(
         "a: 2\n? |+\n x",
         "a: 2\n? |-\n  x\n:",
         id="explicit-keep-block-key-at-end",

@@ -7,10 +7,7 @@
 # case not on it that differs. One case id per line, sorted.
 2LFX
 2XXW
-4RWC
 5WE3
-6BCT
-6CA3
 6HB6
 6LVF
 7TMG
@@ -19,15 +16,11 @@
 9BXH
 9KAX
 9SA2
-A2M4
 BEC7
 BU8L
 CFD4
 CT4Q
-DC7X
-DK95/00
 EHF6
-J3BT
 JTV5
 K3WX
 KK5P
@@ -37,10 +30,8 @@ M5C3
 M7A3
 NJ66
 PW8X
-Q5MG
 RZP5
 UT92
 WZ62
 XW4D
-Y79Y/010
 ZWK4

@@ -1,10 +1,9 @@
 """Plain text the emitter writes at column 0, across a re-emit.
 
-A root scalar and the keys of a root block mapping are written at column 0,
-whatever indentation the source gave them. There a leading ``%`` opens a
-directive, and ``---`` or ``...`` followed by white space is a document marker,
-so plain text that starts that way is quoted. Anywhere else on a line it stays
-plain.
+A root scalar can be written at column 0, and so can the keys of a root block
+mapping. There a leading ``%`` opens a directive, and ``---`` or ``...`` followed
+by white space is a document marker, so plain text that starts that way is
+quoted. Anywhere else on a line it stays plain.
 """
 
 from __future__ import annotations
@@ -30,21 +29,45 @@ def commented_root(src: str) -> bytes:
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("%x\n", b'"%x"\n', id="directive-start"),
+        pytest.param("%\t\n", b'"%"\t\n', id="lone-percent"),
+        pytest.param("--- a\n", b'"--- a"\n', id="start-marker"),
+        pytest.param("...\tx\n", b'"...\\tx"\n', id="end-marker-and-tab"),
+        pytest.param("---\n b\n", b'"--- b"\n', id="marker-folded-onto-a-line"),
+        pytest.param("---x\n", b"---x\n", id="no-marker-without-space"),
+    ],
+)
+@pytest.mark.parametrize("mark", ["", "\ufeff"], ids=["first", "after-bom"])
+def test_root_scalar_at_column_zero(mark: str, text: str, expected: bytes):
+    """A root scalar that would open a directive or marker at column 0 is quoted."""
+    src = f"{mark}!t {text}"
+    doc = yamlrocks.loads(src, option=RT)
+
+    # The tag kept the text out of column 0.
+    doc.node.tag = None
+
+    out = reemit.emit_from_tree(doc)
+    assert out == mark.encode() + expected
+    assert yamlrocks.loads(out) == yamlrocks.loads(src)
+
+
+@pytest.mark.parametrize(
     ("src", "expected"),
     [
-        pytest.param(" %x\n", b'"%x" # note\n', id="directive-start"),
-        pytest.param("\t%\t\n", b'"%" # note\n', id="lone-percent"),
-        pytest.param(" --- a\n", b'"--- a" # note\n', id="start-marker"),
-        pytest.param("\t...\tx\n", b'"...\\tx" # note\n', id="end-marker-and-tab"),
-        pytest.param(" ---\nb\n", b'"--- b" # note\n', id="marker-folded-onto-a-line"),
-        pytest.param("﻿ %x\n", b'\xef\xbb\xbf"%x" # note\n', id="after-bom"),
-        pytest.param(" ---x\n", b"---x # note\n", id="no-marker-without-space"),
+        pytest.param(" %x\n", b" %x # note\n", id="directive-start"),
+        pytest.param("\t%\t\n", b"\t% # note\n", id="lone-percent"),
+        pytest.param(" --- a\n", b" --- a # note\n", id="start-marker"),
+        pytest.param("\t...\tx\n", b"\t...\tx # note\n", id="end-marker-and-tab"),
+        pytest.param(" ---\nb\n", b" --- b # note\n", id="marker-folded-onto-a-line"),
+        pytest.param("\ufeff %x\n", b"\xef\xbb\xbf %x # note\n", id="after-bom"),
         pytest.param("!t %x\n", b"!t %x # note\n", id="after-a-tag"),
         pytest.param("&a ... x\n", b"&a ... x # note\n", id="after-an-anchor"),
     ],
 )
-def test_root_scalar_at_column_zero(src: str, expected: bytes):
-    """A root scalar that would open a directive or marker at column 0 is quoted."""
+def test_root_scalar_past_column_zero(src: str, expected: bytes):
+    """One that stands further in keeps the blanks in front of it, and stays plain."""
     out = commented_root(src)
     assert out == expected
     assert yamlrocks.loads(out) == yamlrocks.loads(src)
@@ -85,12 +108,12 @@ def test_root_mapping_key_at_column_zero(src: str, expected: bytes):
             b"a: 1\n--- ... x\n",
             id="end-marker-on-the-marker-line",
         ),
-        pytest.param("a: 1\n---\n ... x\n", b'a: 1\n---\n"... x"\n', id="end-marker"),
-        pytest.param("a: 1\n---\n %x\n", b'a: 1\n---\n"%x"\n', id="below-the-marker"),
+        pytest.param("a: 1\n---\n ... x\n", b"a: 1\n---\n ... x\n", id="end-marker"),
+        pytest.param("a: 1\n---\n %x\n", b"a: 1\n---\n %x\n", id="below-the-marker"),
     ],
 )
 def test_root_scalar_of_a_later_document(src: str, expected: bytes):
-    """A root scalar below a ``---`` line follows the same rule, one on that line stays plain."""
+    """A root scalar that is not in column 0 stays plain, below a ``---`` and on its line."""
     doc = yamlrocks.loads("z: 0\n---\n" + src, option=RT)
     # Deleting a document rebuilds the stream from the tree; an edit would
     # leave the document holding the scalar as it was written.

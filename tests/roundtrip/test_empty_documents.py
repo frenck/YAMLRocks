@@ -219,9 +219,9 @@ def test_bare_root_after_a_closed_empty_document(source, expected):
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        (b"---\n...\n  plain\n", b"---\n...\nplain # note\n"),
-        (b"---\n...\n  [1, 2]\n", b"---\n...\n[1, 2] # note\n"),
-        (b"---\n...\n  {a: 1}\n", b"---\n...\n{a: 1} # note\n"),
+        (b"---\n...\n  plain\n", b"---\n...\n  plain # note\n"),
+        (b"---\n...\n  [1, 2]\n", b"---\n...\n  [1, 2] # note\n"),
+        (b"---\n...\n  {a: 1}\n", b"---\n...\n  {a: 1} # note\n"),
     ],
 )
 def test_bare_scalar_or_flow_root_after_a_closed_empty_document(source, expected):

@@ -125,12 +125,11 @@ def test_a_block_style_set_far_in_keeps_a_one_digit_indicator(
     ("source", "expected"),
     [
         pytest.param(b"k:\n    !t\n    text\n", b"k:\n    !t text\n", id="tag-above"),
-        pytest.param(b"a:\n\ttext\n", b"a:\n text\n", id="tab"),
         pytest.param(b"? k\n:\n      text\n", b"? k\n: text\n", id="explicit-key"),
     ],
 )
 def test_what_a_rebuild_normalizes_about_a_value_below_its_key(
     source: bytes, expected: bytes
 ) -> None:
-    """A tag above its text joins it, a tab is a space, a `:` takes its value."""
+    """A tag above its text joins it, and a `:` takes its value."""
     assert reemit.emit_from_tree(yamlrocks.loads(source, option=RT)) == expected

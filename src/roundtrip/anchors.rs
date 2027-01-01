@@ -515,7 +515,7 @@ fn detached_clone_budgeted_inner(
     };
     let mut out = YamlNode::new(kind, node.span).with_tag_of(node);
     out.style = node.style;
-    out.set_comments(node.to_comments());
+    out.set_comments(node.to_comments_of_copy());
     out.set_starts_below_introducer(node.starts_below_introducer());
     out.set_properties_below_introducer(node.properties_below_introducer());
     out.set_blank_below_introducer(node.blank_run_below_introducer());

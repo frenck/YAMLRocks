@@ -160,8 +160,8 @@ struct NodeExtras {
 /// with that comment.
 ///
 /// The ones on the blank lines around the node are here as well, each run as
-/// [`BlankRun::whitespace`] holds it, so a node without any pays nothing for
-/// them.
+/// [`BlankRun::whitespace`] holds it, and the ones in front of it and of its
+/// comment that hold a tab. So a node without any pays nothing for them.
 #[derive(Debug, Clone, Default)]
 struct LineEndBlanks {
     /// See [`YamlNode::blanks_behind_start_marker`].
@@ -178,6 +178,12 @@ struct LineEndBlanks {
     lines_before: Box<str>,
     /// See [`YamlNode::whitespace_below_introducer`].
     lines_below_introducer: Box<str>,
+    /// See [`YamlNode::blanks_before_value`].
+    before_value: Box<str>,
+    /// See [`YamlNode::blanks_at_line_start`].
+    at_line_start: Box<str>,
+    /// See [`Comments::blanks_before_inline`].
+    before_inline: Box<str>,
 }
 
 /// A run of blank source lines, the way an edit carries it from one place to
@@ -720,6 +726,7 @@ impl YamlNode {
             if let Some(blanks) = &extras.line_end_blanks {
                 view.blanks_behind_value = &blanks.value;
                 view.blanks_behind_inline = &blanks.inline_comment;
+                view.blanks_before_inline = &blanks.before_inline;
                 view.whitespace_before = &blanks.lines_before;
             }
             view.storage = std::ptr::from_ref::<NodeExtras>(extras).cast();
@@ -1077,6 +1084,53 @@ impl YamlNode {
         }
     }
 
+    /// The blanks counted in [`value_pad`](Self::value_pad) as written, where
+    /// one of them is a tab (`key:\tvalue`). Empty for spaces only, and where
+    /// that count changed since: the tab was in front of something else then.
+    pub fn blanks_before_value(&self) -> &str {
+        self.line_end_blanks()
+            .map(|blanks| &*blanks.before_value)
+            .filter(|blanks| blanks.len() == usize::from(self.value_pad))
+            .unwrap_or_default()
+    }
+
+    /// Record the blanks between the introducer of this node and what follows
+    /// on its line. See [`blanks_before_value`](Self::blanks_before_value).
+    pub fn set_blanks_before_value(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.before_value = blanks;
+        }
+    }
+
+    /// The blanks in front of this node, from the first tab on, where it
+    /// starts a line below its `key:` or `-` (or its anchor and tag do). A tab
+    /// is no indentation, so the spaces in front of it are, and these part
+    /// them from the node. They count in how far in that line stands (see
+    /// [`indentation`](Self::indentation)).
+    ///
+    /// For a document root, all blanks in front of it, spaces too: nothing else
+    /// says how far in a root stands that is no block collection.
+    pub fn blanks_at_line_start(&self) -> &str {
+        self.line_end_blanks()
+            .map_or("", |blanks| &blanks.at_line_start)
+    }
+
+    /// Record the blanks at the start of the node's line. See
+    /// [`blanks_at_line_start`](Self::blanks_at_line_start).
+    pub fn set_blanks_at_line_start(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.at_line_start = blanks;
+        }
+    }
+
+    /// Record the blanks in front of the inline comment, where one of them is a
+    /// tab. See [`Comments::blanks_before_inline`].
+    pub fn set_blanks_before_inline(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.before_inline = blanks;
+        }
+    }
+
     /// The blanks around this node in a flow collection, for a write that
     /// stores `needed` something, as for
     /// [`line_end_blanks_for`](Self::line_end_blanks_for).
@@ -1360,6 +1414,15 @@ impl YamlNode {
         self.comments().to_comments()
     }
 
+    /// The same for a copy of this node at another place, where a tab in front
+    /// of its comment becomes a space.
+    pub fn to_comments_of_copy(&self) -> Comments {
+        Comments {
+            blanks_before_inline: Box::default(),
+            ..self.to_comments()
+        }
+    }
+
     /// Replace this node's comments and spacing with `comments`.
     pub fn set_comments(&mut self, comments: Comments) {
         let Comments {
@@ -1376,6 +1439,7 @@ impl YamlNode {
             modified,
             blanks_behind_value,
             blanks_behind_inline,
+            blanks_before_inline,
             whitespace_before,
         } = comments;
 
@@ -1393,6 +1457,7 @@ impl YamlNode {
         self.set_foot_comments(foot);
         self.set_blanks_behind_value(blanks_behind_value);
         self.set_blanks_behind_inline(blanks_behind_inline);
+        self.set_blanks_before_inline(blanks_before_inline);
         self.set_whitespace_before(whitespace_before);
     }
 
@@ -1417,6 +1482,7 @@ impl YamlNode {
             if let Some(blanks) = &mut extras.line_end_blanks {
                 comments.blanks_behind_value = std::mem::take(&mut blanks.value);
                 comments.blanks_behind_inline = std::mem::take(&mut blanks.inline_comment);
+                comments.blanks_before_inline = std::mem::take(&mut blanks.before_inline);
                 comments.whitespace_before = std::mem::take(&mut blanks.lines_before);
             }
         }
@@ -2461,6 +2527,10 @@ pub struct Comments {
     /// The spaces and tabs [`inline`](Self::inline) ends in, which are no part
     /// of its text.
     pub blanks_behind_inline: Box<str>,
+    /// The blanks counted in [`inline_spaces`](Self::inline_spaces) as written,
+    /// where one of them is a tab (`x: 1\t# note`). Empty for spaces only. They
+    /// are only written while they are as many as that says.
+    pub blanks_before_inline: Box<str>,
     /// The spaces and tabs on the blank lines counted in
     /// [`blank_before`](Self::blank_before), as [`BlankRun::whitespace`] holds
     /// them.
@@ -2752,7 +2822,7 @@ impl Comments {
     ///
     /// - The surroundings of the slot are inherited: the blank lines above it
     ///   with the white space on them, its comments before, inline and after,
-    ///   the run of spaces before that inline comment (so its column stays put),
+    ///   the run of blanks before that inline comment (so its column stays put),
     ///   whether it has a space behind its `#`, the blanks behind it, whether
     ///   that comment sits on the introducer line (`key: # note`), the gap
     ///   between the `:` or `-` and the value, and the blanks that end the
@@ -2778,6 +2848,7 @@ impl Comments {
             modified: _,
             blanks_behind_value,
             blanks_behind_inline,
+            blanks_before_inline,
             whitespace_before,
         } = replaced;
 
@@ -2793,6 +2864,7 @@ impl Comments {
         self.foot.retain(|comment| !comment.is_in_brackets());
         self.blanks_behind_value = blanks_behind_value;
         self.blanks_behind_inline = blanks_behind_inline;
+        self.blanks_before_inline = blanks_before_inline;
     }
 
     /// Record the blank lines above the node. See
@@ -2827,6 +2899,7 @@ impl Comments {
             modified: self.modified,
             blanks_behind_value: &self.blanks_behind_value,
             blanks_behind_inline: &self.blanks_behind_inline,
+            blanks_before_inline: &self.blanks_before_inline,
             whitespace_before: &self.whitespace_before,
             storage: std::ptr::from_ref(self).cast(),
         }
@@ -2878,6 +2951,9 @@ pub struct CommentsView<'a> {
     /// The blanks [`inline`](Self::inline) ends in. See
     /// [`Comments::blanks_behind_inline`].
     pub blanks_behind_inline: &'a str,
+    /// The blanks in front of [`inline`](Self::inline), where one of them is a
+    /// tab. See [`Comments::blanks_before_inline`].
+    pub blanks_before_inline: &'a str,
     /// The spaces and tabs on the blank lines before the node. See
     /// [`Comments::whitespace_before`].
     pub whitespace_before: &'a str,
@@ -2903,6 +2979,7 @@ impl<'a> CommentsView<'a> {
         modified: false,
         blanks_behind_value: "",
         blanks_behind_inline: "",
+        blanks_before_inline: "",
         whitespace_before: "",
         storage: std::ptr::null(),
     };
@@ -2990,6 +3067,7 @@ impl<'a> CommentsView<'a> {
             modified: self.modified,
             blanks_behind_value: self.blanks_behind_value.into(),
             blanks_behind_inline: self.blanks_behind_inline.into(),
+            blanks_before_inline: self.blanks_before_inline.into(),
             whitespace_before: self.whitespace_before.into(),
         }
     }
@@ -3790,6 +3868,7 @@ mod tests {
             modified: false,
             blanks_behind_value: "  ".into(),
             blanks_behind_inline: "\t".into(),
+            blanks_before_inline: " \t  ".into(),
             whitespace_before: "\n ".into(),
         };
         let mut replacement = Comments {
@@ -3810,6 +3889,7 @@ mod tests {
         assert_eq!(replacement.value_pad, 3);
         assert_eq!(replacement.foot, [FootComment::below("after")]);
         assert_eq!(&*replacement.blanks_behind_inline, "\t");
+        assert_eq!(&*replacement.blanks_before_inline, " \t  ");
         assert_eq!(&*replacement.blanks_behind_value, "  ");
 
         // The old value's own text does not (a comment inside its brackets

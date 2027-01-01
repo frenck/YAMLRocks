@@ -1325,6 +1325,13 @@ impl RoundTripEmitter {
             self.emit_blank_run(&spacing.opening);
         }
         let comment_written = marker_line.as_ref().and_then(|line| line.comment);
+        let properties_written = marker_line.as_ref().is_some_and(|line| line.properties);
+        let opens_line = node.source().is_none() && !holds_content && !properties_written;
+        let line_start = if opens_line {
+            node.blanks_at_line_start()
+        } else {
+            ""
+        };
         self.emit_head_lines(written_comments(node), root_column, |comment| {
             !goes_above_marker(node, comment)
                 && !comment_written.is_some_and(|written| std::ptr::eq(written, comment))
@@ -1341,11 +1348,13 @@ impl RoundTripEmitter {
         // `!tag` + `emit_value_after_colon(inner, 0)`. A loaded collection keeps
         // its source column, and any other untagged root sits flush.
         let tagged_root = node.synthetic && node.tag().is_some();
-        let properties_written = marker_line.is_some_and(|line| line.properties);
+        if !node.is_filled_block_collection() {
+            self.buf.extend_from_slice(line_start.as_bytes());
+        }
         match &node.kind {
             YamlNodeKind::Mapping(pairs) if node.style == NodeStyle::Block && !pairs.is_empty() => {
                 if !properties_written {
-                    self.emit_anchor_tag_line(node, 0);
+                    self.emit_anchor_tag_line(node, 0, line_start);
                 }
                 let body = if tagged_root {
                     self.step()
@@ -1358,7 +1367,7 @@ impl RoundTripEmitter {
                 if node.style == NodeStyle::Block && !items.is_empty() =>
             {
                 if !properties_written {
-                    self.emit_anchor_tag_line(node, 0);
+                    self.emit_anchor_tag_line(node, 0, line_start);
                 }
                 // Indentless keeps the dashes flush with the tag even for a tagged
                 // root sequence, as the fast encoder does.
@@ -1798,14 +1807,16 @@ impl RoundTripEmitter {
             self.emit_inline_comment(val.comments());
         }
         self.end_introducer_line(val);
+        let (line_indent, blanks) = self.line_start(val, indent, child);
         for comment in val.comments().head_below_key() {
-            self.emit_head_comment(comment, child);
+            self.emit_head_comment(comment, line_indent);
         }
         if empty {
-            self.emit_properties_below_introducer(val, child);
+            self.emit_properties_below_introducer(val, indent, child);
             return;
         }
-        self.write_indent(child);
+        self.write_indent(line_indent);
+        self.buf.extend_from_slice(blanks.as_bytes());
         if val.properties_below_introducer() {
             self.emit_anchor_tag(val);
         }
@@ -2047,7 +2058,8 @@ impl RoundTripEmitter {
                 self.end_introducer_line(val);
                 self.emit_head(val.comments(), child);
                 let properties_indent = self.loaded_properties_column(val, child);
-                self.emit_properties_below_introducer(val, properties_indent.unwrap_or(child));
+                let column = properties_indent.unwrap_or(child);
+                self.emit_properties_below_introducer(val, indent, column);
                 self.emit_block_mapping(m, child);
                 // A trailing comment block at the end of the mapping, indented
                 // with its keys.
@@ -2102,7 +2114,7 @@ impl RoundTripEmitter {
                     None if seq_indent > indent => seq_indent,
                     None => child,
                 };
-                self.emit_properties_below_introducer(val, properties_indent);
+                self.emit_properties_below_introducer(val, indent, properties_indent);
                 self.emit_block_sequence(s, seq_indent);
                 // A trailing comment block at the end of the sequence, aligned
                 // with its dashes.
@@ -2119,7 +2131,7 @@ impl RoundTripEmitter {
             // lossless under aliasing.
             _ if self.is_empty_entry(val) => {
                 let properties_indent = self.loaded_step(val).map_or(child, |step| indent + step);
-                self.emit_empty_entry(val, child, properties_indent);
+                self.emit_empty_entry(val, indent, child, properties_indent);
             }
             // A value the author wrote below its key, with a comment left on the
             // key line (`key: # note`). Keep both where they were: pushing the
@@ -2127,14 +2139,10 @@ impl RoundTripEmitter {
             _ if val.inline_before_value => {
                 self.continuation_floor = indent + 1;
                 let child = indent + self.loaded_step(val).unwrap_or(self.step());
-                self.emit_value_below_introducer(val, child);
+                self.emit_value_below_introducer(val, indent, child);
             }
             _ => {
-                // Restore the padding between the `:` and an inline value
-                // (`example:      true`); one space for a synthetic value.
-                for _ in 0..val.value_pad.max(1) {
-                    self.buf.push(b' ');
-                }
+                self.emit_value_pad(val);
                 self.emit_anchor_tag(val);
                 self.continuation_floor = indent + 1;
                 // A block-scalar value's body sits one step past the key, matching
@@ -2198,11 +2206,12 @@ impl RoundTripEmitter {
         self.buf.push(b'\n');
     }
 
-    /// Emit a value that sits on the line(s) below its introducer, after the
+    /// Emit a value that sits on the line(s) below its introducer, in the entry
+    /// at `entry_column`, after the
     /// comment the author left on the `key:`/`-` line itself, if any. The cursor
     /// sits just past that introducer; the comment closes the line, any standalone
     /// comments between the two follow, then the value at `indent`.
-    fn emit_value_below_introducer(&mut self, val: &YamlNode, indent: usize) {
+    fn emit_value_below_introducer(&mut self, val: &YamlNode, entry_column: usize, indent: usize) {
         // An anchor or tag stays where the author wrote it: on the introducer
         // line, ahead of the comment (`key: &a # note`), or below it, in front
         // of the value. It binds to the value either way, but moving it to the
@@ -2219,10 +2228,12 @@ impl RoundTripEmitter {
         // Only the comments written below the introducer: a sequence item's own
         // caller has already emitted the ones above its `-`, and a mapping value
         // has none there (they belong to the key, which was walked first).
+        let (line_indent, blanks) = self.line_start(val, entry_column, indent);
         for comment in val.comments().head_below_introducer() {
-            self.emit_head_comment(comment, indent);
+            self.emit_head_comment(comment, line_indent);
         }
-        self.write_indent(indent);
+        self.write_indent(line_indent);
+        self.buf.extend_from_slice(blanks.as_bytes());
         if val.properties_below_introducer() {
             self.emit_anchor_tag(val);
         }
@@ -2235,12 +2246,18 @@ impl RoundTripEmitter {
         self.end_line();
     }
 
-    /// Finish an empty entry (`key: !t # note`, `- &a`) on its introducer's
-    /// line. The cursor sits just past the `:` or `-`. Head comments the author
+    /// Finish an empty entry (`key: !t # note`, `- &a`) at `entry_column` on its
+    /// introducer's line. The cursor sits just past the `:` or `-`. Head comments the author
     /// wrote below that line follow it at `indent`, where the value would have
     /// started, and an anchor and tag on a line of their own at
     /// `properties_indent`.
-    fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize, properties_indent: usize) {
+    fn emit_empty_entry(
+        &mut self,
+        node: &YamlNode,
+        entry_column: usize,
+        indent: usize,
+        properties_indent: usize,
+    ) {
         self.emit_properties_on_introducer(node);
         self.emit_inline_comment(node.comments());
         self.close_introducer_line(node);
@@ -2248,6 +2265,11 @@ impl RoundTripEmitter {
         self.emit_blank_lines_below_introducer(node);
         let below_blank_lines = self.buf.len();
 
+        // The comments are counted from the spaces that line starts with.
+        let indent = match self.line_start(node, entry_column, properties_indent) {
+            (_, "") => indent,
+            (line_indent, _) => line_indent,
+        };
         // Those below a bare dash went above it, see `emit_head_above_dash`.
         if node.inline_before_value {
             for comment in node.comments().head_below_introducer() {
@@ -2258,7 +2280,7 @@ impl RoundTripEmitter {
         for comment in node.comments().head_behind_header() {
             self.emit_comment_line(comment.written(), indent);
         }
-        self.emit_properties_below_introducer(node, properties_indent);
+        self.emit_properties_below_introducer(node, entry_column, properties_indent);
 
         // With nothing written below them, the blank lines would be the next
         // entry's.
@@ -2421,7 +2443,7 @@ impl RoundTripEmitter {
         // empty item lossless under aliasing.
         if self.is_empty_entry(item) {
             let properties_indent = self.loaded_step(item).map_or(child, |step| indent + step);
-            self.emit_empty_entry(item, child, properties_indent);
+            self.emit_empty_entry(item, indent, child, properties_indent);
             return;
         }
         match &item.kind {
@@ -2442,7 +2464,8 @@ impl RoundTripEmitter {
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
                     let properties_indent = self.loaded_properties_column(item, child);
-                    self.emit_properties_below_introducer(item, properties_indent.unwrap_or(child));
+                    let column = properties_indent.unwrap_or(child);
+                    self.emit_properties_below_introducer(item, indent, column);
                     self.emit_block_mapping(m, child);
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
@@ -2492,7 +2515,8 @@ impl RoundTripEmitter {
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
                     let properties_indent = self.loaded_properties_column(item, child);
-                    self.emit_properties_below_introducer(item, properties_indent.unwrap_or(child));
+                    let column = properties_indent.unwrap_or(child);
+                    self.emit_properties_below_introducer(item, indent, column);
                     self.emit_block_sequence(s, child);
                 } else if item.compact {
                     // A compact nested sequence (`- - 1`) keeps its first item on
@@ -2517,14 +2541,10 @@ impl RoundTripEmitter {
             _ if item.comments().opens_below_introducer() || item.starts_below_introducer() => {
                 self.continuation_floor = indent + 1;
                 let child = indent + self.loaded_step(item).unwrap_or(STEP);
-                self.emit_value_below_introducer(item, child);
+                self.emit_value_below_introducer(item, indent, child);
             }
             _ => {
-                // Restore the padding between the `-` and an inline item
-                // (`-    item`); one space for a synthetic item.
-                for _ in 0..item.value_pad.max(1) {
-                    self.buf.push(b' ');
-                }
+                self.emit_value_pad(item);
                 self.emit_anchor_tag(item);
                 self.continuation_floor = indent + 1;
                 self.emit_inline_content(item, child);
@@ -3577,7 +3597,7 @@ impl RoundTripEmitter {
         }
 
         for comment in node.comments().head_behind_header() {
-            self.push_inline_comment(comment.written(), comment.header_spaces);
+            self.push_inline_comment(comment.written(), "", comment.header_spaces);
             self.header_comments_settled = Some(this);
         }
     }
@@ -3592,7 +3612,10 @@ impl RoundTripEmitter {
             return;
         }
 
-        self.push_inline_comment(comment, comments.inline_spaces);
+        let blanks = comments.blanks_before_inline;
+        let is_as_loaded = blanks.len() == comments.inline_spaces as usize;
+        let blanks = if is_as_loaded { blanks } else { "" };
+        self.push_inline_comment(comment, blanks, comments.inline_spaces);
         self.inline_comment_written = Some(this);
     }
 
@@ -3617,11 +3640,10 @@ impl RoundTripEmitter {
     }
 
     /// Write ` # comment`, restoring the original padding before the `#`
-    /// (alignment) or a single space for a synthetic comment (`spaces` 0).
-    fn push_inline_comment(&mut self, comment: CommentText<'_>, spaces: u32) {
-        for _ in 0..spaces.max(1) {
-            self.buf.push(b' ');
-        }
+    /// (alignment) or a single space for a synthetic comment (`count` 0). See
+    /// [`push_padding`](Self::push_padding).
+    fn push_inline_comment(&mut self, comment: CommentText<'_>, blanks: &str, count: u32) {
+        self.push_padding(blanks, count as usize);
         push_comment(&mut self.buf, comment);
     }
 
@@ -3705,10 +3727,50 @@ impl RoundTripEmitter {
     /// follow cleanly.
     fn emit_anchor_tag_compact(&mut self, node: &YamlNode) {
         if node.anchor().is_some() || node.tag().is_some() {
-            for _ in 0..node.value_pad.max(1) {
-                self.buf.push(b' ');
-            }
+            self.emit_value_pad(node);
             self.emit_properties(node);
+        }
+    }
+
+    /// Write the padding between the `:` or `-` in front of `node` and what
+    /// follows on that line, its value or its anchor and tag, as it was loaded
+    /// (`example:      true`, `-    item`). One space for a synthetic node.
+    ///
+    /// Only for something on that line that is no entry of a block collection: a
+    /// tab in front of one would be read as its indentation.
+    fn emit_value_pad(&mut self, node: &YamlNode) {
+        self.push_padding(node.blanks_before_value(), usize::from(node.value_pad));
+    }
+
+    /// Write padding of `count` blanks: `blanks`, the ones its source has, or
+    /// without those that many spaces, and at least one.
+    fn push_padding(&mut self, blanks: &str, count: usize) {
+        if blanks.is_empty() {
+            self.buf.push_spaces(count.max(1));
+        } else {
+            self.buf.extend_from_slice(blanks.as_bytes());
+        }
+    }
+
+    /// Where the line starts that `node` is on, below the `key:` or `-` of its
+    /// entry at `entry_column`, when what it holds goes at `column`: how many
+    /// spaces it is indented, and the blanks behind those. There are only any
+    /// when one is a tab, for a node that is where it was loaded.
+    ///
+    /// A tab is no indentation, so it takes as many spaces as that entry has to
+    /// put one behind them. With fewer, it is spaces up to `column`.
+    fn line_start<'a>(
+        &self,
+        node: &'a YamlNode,
+        entry_column: usize,
+        column: usize,
+    ) -> (usize, &'a str) {
+        let blanks = node.blanks_at_line_start();
+        let indent = column.saturating_sub(blanks.len());
+        if self.loaded_indentation(node).is_some() && indent >= entry_column {
+            (indent, blanks)
+        } else {
+            (column, "")
         }
     }
 
@@ -3721,11 +3783,18 @@ impl RoundTripEmitter {
         }
     }
 
-    /// The counterpart: emit them on their own line at `indent`, below the
-    /// introducer and the comment lines that follow it.
-    fn emit_properties_below_introducer(&mut self, node: &YamlNode, indent: usize) {
+    /// The counterpart: emit them on their own line at `column`, below the
+    /// introducer of the entry at `entry_column` and the comment lines that
+    /// follow it.
+    fn emit_properties_below_introducer(
+        &mut self,
+        node: &YamlNode,
+        entry_column: usize,
+        column: usize,
+    ) {
         if node.properties_below_introducer() {
-            self.emit_anchor_tag_line(node, indent);
+            let (indent, blanks) = self.line_start(node, entry_column, column);
+            self.emit_anchor_tag_line(node, indent, blanks);
         }
     }
 
@@ -3741,12 +3810,14 @@ impl RoundTripEmitter {
         column.checked_add_signed(isize::from(offset))
     }
 
-    /// Emit an anchor/tag for a block collection on its own preceding line.
-    fn emit_anchor_tag_line(&mut self, node: &YamlNode, indent: usize) {
+    /// Emit an anchor/tag for a block collection on its own preceding line,
+    /// behind `indent` spaces and `blanks`.
+    fn emit_anchor_tag_line(&mut self, node: &YamlNode, indent: usize, blanks: &str) {
         if node.anchor().is_none() && node.tag().is_none() {
             return;
         }
         self.write_indent(indent);
+        self.buf.extend_from_slice(blanks.as_bytes());
         self.emit_properties(node);
         self.buf
             .extend_from_slice(node.blanks_behind_properties().as_bytes());
@@ -5599,13 +5670,14 @@ mod tests {
         reemit_stream(input, &compose_stream(input))
     }
 
-    /// Like [`reemit`], with every block collection moved to where the emitter
-    /// puts one that has no column of its own: a step in, and the root in
+    /// Like [`reemit`], with everything moved to where the emitter puts what has
+    /// no column of its own: a block collection a step in, and the root in
     /// column 0.
     fn reemit_moved(input: &str) -> String {
         fn forget_indentation(node: &mut YamlNode) {
             // Too far to be recorded.
             node.set_indentation(u32::MAX);
+            node.set_blanks_at_line_start("".into());
             match &mut node.kind {
                 YamlNodeKind::Mapping(pairs) => {
                     for (key, value) in pairs {
@@ -6488,7 +6560,7 @@ mod tests {
             ("a: 1\n? b\n&x c: 3\n", "a: 1\n? b\n:\n&x c: 3\n"),
             // The comment after a flow key's `:` trails the empty value, not
             // the entry inside the key, so the key stays on one line.
-            ("[Y]:\t#\n", "[Y]: #\n"),
+            ("[Y]:\t#\n", "[Y]:\t#\n"),
             ("{a}: #\n", "{a}: #\n"),
             // A keep-chomped block scalar that ended the input, now followed by
             // the explicit key's `:`.

@@ -2604,6 +2604,7 @@ impl YAMLRocksNode {
             comments.inline_spaces = 0;
             comments.inline_unspaced = false;
             comments.blanks_behind_inline = Box::default();
+            comments.blanks_before_inline = Box::default();
         });
         if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
@@ -7844,6 +7845,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
         Some(source) => source.comments.as_deref().cloned().unwrap_or_default(),
         None => target.take_comments(),
     };
+    // A tab stays in front of the comment of the value it was loaded with.
+    position_comments.blanks_before_inline = Box::default();
     if let Styling::Wrapping { is_item } = styling {
         copy::drop_inside_comments(&mut position_comments, is_item);
     }

@@ -1765,6 +1765,14 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The indentation of every block mapping and list, counted from the key or dash it
   belongs to, also in a file that mixes steps. A document that starts further in
   than the first column stays there.
+- Tabs that part a value or a comment from what is in front of it on its line:
+  behind the `:` or `-` (`key:<tab>value`), in front of a comment (`1<tab># note`),
+  and behind the spaces a value below its key starts its line with. Each comes
+  back in the exact mix of tabs and spaces it was written in, until you replace
+  the value, set another comment, or copy it elsewhere: a rebuild writes as many
+  spaces there.
+- The blanks in front of a document that is a single value (`  [1, 2]`), until you
+  replace that value.
 - The column of a value on the line below its key or dash (`key:`, then the
   text further in), and of an anchor or tag on a line of its own above a block
   mapping or list
@@ -1835,7 +1843,7 @@ Round-trip mode keeps the parts of a document that carry human intent:
   to: a commented-out setting stays as deep as it was, and a `####` banner at the
   start of the line stays there. A comment you add or change lines up with its
   entry. So does one that a rebuild would otherwise write into the text of the
-  block scalar (`|` or `>`) right above it. A comment with a tab in front of it
+  block scalar (`|` or `>`) right above it. A comment line with a tab in front of it
   is not kept in its column, and neither is one inside a flow collection.
 - Spaces and tabs in a flow collection: inside the brackets (`[ a ]`) and around
   every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a value that is

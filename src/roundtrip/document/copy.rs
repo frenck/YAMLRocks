@@ -724,6 +724,7 @@ pub(crate) fn copied_node(
             comments.inline_unspaced = false;
             comments.inline_before_value = false;
             comments.blanks_behind_inline = Box::default();
+            comments.blanks_before_inline = Box::default();
         });
         Vec::new()
     } else {
@@ -768,6 +769,7 @@ impl Copier<'_, '_, '_> {
             comments.set_blank_before(BlankRun::default());
             comments.value_pad = 0;
             comments.blanks_behind_value = Box::default();
+            comments.blanks_before_inline = Box::default();
             match role {
                 Role::Key => comments.head.clear(),
                 Role::Item => comments.head.retain(is_inside_item),
@@ -854,7 +856,7 @@ impl Copier<'_, '_, '_> {
         copy.synthetic = node.synthetic;
         copy.explicit_key = node.explicit_key;
         copy.set_colon_left_out(node.colon_left_out());
-        copy.set_comments(node.to_comments());
+        copy.set_comments(node.to_comments_of_copy());
         copy.set_starts_below_introducer(node.starts_below_introducer());
         copy.set_properties_below_introducer(node.properties_below_introducer());
         copy.set_blank_below_introducer(node.blank_run_below_introducer());

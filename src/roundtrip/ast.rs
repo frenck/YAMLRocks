@@ -143,6 +143,8 @@ struct NodeExtras {
     raw: Option<Box<str>>,
     /// See [`YamlNode::replays_raw`].
     raw_was_copied: bool,
+    /// See [`YamlNode::text_floor`].
+    text_floor: Option<u32>,
     /// Comments on their own line(s) that end this node. See
     /// [`Comments::foot`].
     foot_comments: Vec<FootComment>,
@@ -500,6 +502,9 @@ pub struct ReplacedText {
     pub tag: Option<NodeTag>,
     /// Whether it was a block mapping or sequence with entries.
     pub is_block_collection: bool,
+    /// The column of the block collection its last entry held, when it was one
+    /// itself: comments below it, from that column on, ended that one.
+    pub last_block_column: Option<usize>,
     /// Whether it ended in a keep-chomped block scalar (`|+`), so the blank
     /// lines at its end were part of its value.
     pub keeps_line_breaks: bool,
@@ -956,10 +961,12 @@ impl YamlNode {
         }
     }
 
-    /// Whether this node is the value of a flow mapping key written without
-    /// its `:` (`{a, b}`, `[? a]`), which leaves the value out with it.
-    /// Preserved so a rebuild does not write a `:` the source never had: a
-    /// template placeholder like `{{ name }}` is two such mappings.
+    /// Whether this node is the value of a key written without its `:`, which
+    /// leaves the value out with it: one in a flow mapping (`{a, b}`,
+    /// `[? a]`), or an explicit one in a block mapping (`? a`). Preserved so a
+    /// rebuild does not write a `:` the source never had: a template
+    /// placeholder like `{{ name }}` is two such mappings, and a set
+    /// (`!!set`) is usually written as such keys.
     pub fn colon_left_out(&self) -> bool {
         self.extras
             .as_ref()
@@ -1420,6 +1427,45 @@ impl YamlNode {
     pub fn set_raw_was_copied(&mut self, was_copied: bool) {
         if let Some(extras) = self.extras_for(was_copied) {
             extras.raw_was_copied = was_copied;
+        }
+    }
+
+    /// For a plain or quoted scalar over several lines in a flow collection or
+    /// behind a `?`: the lowest column its further lines could start in where
+    /// it was loaded, one past that of the block mapping or sequence around it.
+    /// Kept so that they move along with what they are in, as the other lines
+    /// of a flow collection do. `None` for any other node.
+    pub fn text_floor(&self) -> Option<usize> {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.text_floor)
+            .map(|floor| floor as usize)
+    }
+
+    /// Take the [`text_floor`](Self::text_floor) of `original`, whose text this
+    /// scalar is written with.
+    pub fn copy_text_floor_of(&mut self, original: &Self) {
+        let floor = original
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.text_floor);
+        if let Some(extras) = self.extras_for(floor.is_some()) {
+            extras.text_floor = floor;
+        }
+    }
+
+    /// Record the [`text_floor`](Self::text_floor) of a scalar that keeps the
+    /// source of its lines.
+    pub fn set_text_floor(&mut self, floor: u32) {
+        let spans_lines = !matches!(
+            self.kind,
+            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+        ) && self
+            .comments()
+            .raw
+            .is_some_and(|raw| raw.contains(['\n', '\r']));
+        if spans_lines {
+            self.extras_mut().text_floor = Some(floor);
         }
     }
 
@@ -2232,12 +2278,26 @@ impl YamlNode {
             anchor: self.anchor().map(str::to_owned),
             tag: self.tag().cloned(),
             is_block_collection: self.is_filled_block_collection(),
+            last_block_column: self
+                .last_block_entry()
+                .map(|last| last.span.column as usize),
             keeps_line_breaks: self.ends_in_kept_line_breaks(),
             style: match &self.kind {
                 YamlNodeKind::Scalar(_, style) => Some(*style),
                 _ => None,
             },
         })
+    }
+
+    /// The block collection that is the last entry of this block collection,
+    /// which the comments right below its content can end.
+    pub fn last_block_entry(&self) -> Option<&YamlNode> {
+        let last = match &self.kind {
+            YamlNodeKind::Mapping(pairs) => &pairs.last()?.1,
+            YamlNodeKind::Sequence(items) => items.last()?,
+            _ => return None,
+        };
+        (self.style == NodeStyle::Block && last.is_filled_block_collection()).then_some(last)
     }
 
     /// Whether this is a pair in a flow sequence that starts where its key
@@ -4007,6 +4067,7 @@ mod tests {
             anchor: None,
             tag: None,
             is_block_collection: true,
+            last_block_column: None,
             keeps_line_breaks: false,
             style: None,
         };

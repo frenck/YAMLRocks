@@ -484,6 +484,7 @@ pub(crate) fn keep_text(
         new.kind = old.kind.clone();
         if let Some(source) = source.filter(|source| is_source_to_keep(source, old)) {
             new.set_raw(Some(source.to_owned()));
+            new.copy_text_floor_of(old);
         }
         return;
     }

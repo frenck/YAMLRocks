@@ -127,3 +127,44 @@ def test_a_directive_behind_an_explicit_key_stays_a_directive(
 
     expected = source.replace(b"{k: 1}", b"{\n    k: 1 # n\n  }")
     assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"? a\n  true\n: null\n  d\n? e\n  42\n", id="plain"),
+        pytest.param(b"? a\n\n     b\n   c\n: 1\n", id="blank-line-and-columns"),
+        pytest.param(b'? "a\\\n  b \\u00C4"\n: 1\n', id="double-quoted"),
+        pytest.param(b"? 'a\n  b'\n", id="single-quoted-without-a-colon"),
+        pytest.param(b"? &x !t a\n %b\n: 1\n", id="anchor-and-tag"),
+        pytest.param(b"- x:\n    ? a\n      b\n    : 1\n", id="nested"),
+        pytest.param(b"? [a\n  b, {c\n  d: 1}]\n: 1\n", id="in-a-flow-list"),
+        pytest.param(b"? a\r\n  b\r\n: 1\r\n", id="carriage-returns"),
+    ],
+)
+def test_a_rebuild_keeps_the_lines_of_a_text_behind_a_question_mark(
+    source: bytes,
+) -> None:
+    """A key over several lines comes back on them behind its `?`."""
+    rebuilt = reemit.emit_from_tree(yamlrocks.loads(source, option=RT))
+
+    assert rebuilt == source
+
+
+def test_a_comment_behind_a_key_over_lines_is_no_part_of_it() -> None:
+    """The comment that ends the last line of a key stays a comment."""
+    source = b"? a\n  b # note\n? c\n"
+    rebuilt = reemit.emit_from_tree(yamlrocks.loads(source, option=RT))
+
+    assert rebuilt == source
+    assert yamlrocks.loads(rebuilt) == {"a b": None, "c": None}
+
+
+def test_the_lines_of_a_key_move_with_a_copy() -> None:
+    """The lines of a copied key keep their distance to its `?`."""
+    doc = yamlrocks.loads(b"m:\n  ? a\n    b\n  : 1\nz: 1\n", option=RT)
+    doc["z"] = [{"q": doc.node["m"]}]
+
+    output = reemit.emit_both_ways(doc)
+    assert output == (b"m:\n  ? a\n    b\n  : 1\nz:\n- q:\n    ? a\n      b\n    : 1\n")
+    assert yamlrocks.loads(output) == doc.to_dict()

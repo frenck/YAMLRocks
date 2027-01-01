@@ -71,6 +71,10 @@ KEPT = [
         "a: 2\ns:\n- k:\n  - b\n  -\n  : v\n",
         id="item-mapping-empty-item-before-empty-key",
     ),
+    pytest.param("a: 2\n?\n&x : 1\n", id="explicit-empty-key-then-anchored-empty-key"),
+    pytest.param("a: 2\n? b\n&x c: 3\n", id="explicit-key-then-anchored-key"),
+    pytest.param("a: 2\n? |+\n x", id="explicit-keep-block-key-at-end"),
+    pytest.param("a: 2\n? !t |+\n x", id="explicit-tagged-keep-block-key-at-end"),
     pytest.param("a: 2\nk:\n  [b]: #\n", id="comment-after-nested-flow-key"),
 ]
 
@@ -87,29 +91,9 @@ def test_key_reemits_as_written(src: str) -> None:
 # Shapes whose source form cannot be kept as is, with what is written instead.
 REWRITTEN = [
     pytest.param(
-        "a: 2\n?\n&x : 1\n",
-        "a: 2\n?\n:\n&x : 1\n",
-        id="explicit-empty-key-then-anchored-empty-key",
-    ),
-    pytest.param(
-        "a: 2\n? b\n&x c: 3\n",
-        "a: 2\n? b\n:\n&x c: 3\n",
-        id="explicit-key-then-anchored-key",
-    ),
-    pytest.param(
         "a: 2\nf: [: v]\n",
         "a: 2\nf: [{: v}]\n",
         id="flow-sequence-pair-empty-key",
-    ),
-    pytest.param(
-        "a: 2\n? |+\n x",
-        "a: 2\n? |-\n  x\n:",
-        id="explicit-keep-block-key-at-end",
-    ),
-    pytest.param(
-        "a: 2\n? !t |+\n x",
-        "a: 2\n? !t |-\n  x\n:",
-        id="explicit-tagged-keep-block-key-at-end",
     ),
 ]
 

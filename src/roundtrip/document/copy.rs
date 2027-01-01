@@ -837,7 +837,13 @@ impl Copier<'_, '_, '_> {
                         if matches!(key.kind, YamlNodeKind::Alias(_)) {
                             super::set_blank_above_first_entry(&mut new_key, BlankRun::default());
                         }
-                        let value = self.copy(value, file_id, Role::Value, entries_in_flow)?;
+                        let mut value = self.copy(value, file_id, Role::Value, entries_in_flow)?;
+                        // A flow collection writes the entry of a block mapping
+                        // (`? key`) with its `:`, which parts an empty key and a
+                        // comment behind it.
+                        if entries_in_flow && node.style == NodeStyle::Block {
+                            value.set_colon_left_out(false);
+                        }
                         Ok((new_key, value))
                     })
                     .collect::<PyResult<_>>()?,
@@ -1075,6 +1081,7 @@ impl Copier<'_, '_, '_> {
             let keeps = fits && is_current;
             let raw = keeps.then(|| raw.replace("\r\n", "\n").replace('\r', "\n"));
             copy.set_raw(raw);
+            copy.copy_text_floor_of(node);
             if is_retouched && !settle_header_comment(copy) {
                 copy.set_raw(None);
             }

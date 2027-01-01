@@ -1766,6 +1766,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
 - The escapes of a double-quoted text (`"\u00C4"`, `"\x41"`), as they are
   written
+- A plain or quoted text written over more than one line, with its lines and their
+  indentation: as a value, inside a flow collection (also as a key of a flow
+  mapping), and behind a `?`. In a flow collection or behind a `?`, the lines move
+  along when you copy it to another depth. A text goes on one line where YAML
+  takes a key on one line only, and when you change it.
 - Flow (`[a, b]`, `{a: 1}`) versus block collection layout
 - The indentation of every block mapping and list, counted from the key or dash it
   belongs to, also in a file that mixes steps. A document that starts further in
@@ -1783,6 +1788,10 @@ Round-trip mode keeps the parts of a document that carry human intent:
   mapping or list
 - A block mapping or list on the line of the `?` or `:` of an explicit key
   (`? long key`, then `: name: value`)
+- An explicit key written without a `:` (`? key`), as in a `!!set`, with a comment
+  behind it. It gets a `:` on the line below once you set a value, an anchor, a tag
+  or a first comment on that entry. So does one that ends up right above an entry
+  without a key (`: value`), which it would take as its own.
 - An explicit `---` document-start marker, and which comments stand above it.
   Those belong to the document the `---` opens. A comment you set goes below
   the `---`.

@@ -56,8 +56,10 @@ _PRELUDE = """
                 while not stop.is_set():
                     shared[f"new{number}_{round_number % 50}"] = value(round_number)
                     shared.pop(f"new{number}_{(round_number - 7) % 50}", None)
-                    # One call that sets both, so no moment exists at which
-                    # the dict holds two different values here.
+                    # One call that sets both. Another thread can still see
+                    # them differ: without the GIL, CPython lets go of the
+                    # dict halfway through update() when the writer has to
+                    # wait for a lock, which `dict.copy()` shows as well.
                     pair = [number, round_number]
                     shared.update(left=pair, right=pair)
                     round_number += 1
@@ -168,10 +170,13 @@ def test_dumps_of_a_dict_another_thread_resizes_succeeds():
             return yamlrocks.dumps(shared)
 
         def check(result):
-            # The output is the dict as it stood at one moment, not a mix of
-            # two: the pair the writers always set together still matches.
+            # What the writers never touch is all there, and what they set is
+            # whole. The pair they set together can differ: see the writers.
             written = yamlrocks.loads(result)
-            assert written["left"] == written["right"], written
+            for n in range(200):
+                assert written.get(f"key{n}") == [n, {"x": n}], (n, written.get(f"key{n}"))
+            for side in ("left", "right"):
+                assert len(written[side]) == 2, written[side]
 
         read_while_resized(shared, read, value=lambda n: [1, 2, n], check=check)
         """

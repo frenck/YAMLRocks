@@ -8,6 +8,7 @@
 //!   carrying source locations.
 //! * [`encode`] turns arbitrary Python objects (datetime, uuid, Decimal, Enum,
 //!   dataclasses, and, opt-in, numpy) into a `Value` tree for emission.
+//! * [`ordered_dict`] reads an `OrderedDict` in its own order.
 //! * [`merge`] applies `<<` merges to the Python objects a load built.
 //!
 //! The two context types shared across those modules ([`TagPolicy`] and
@@ -24,15 +25,17 @@ mod annotate;
 mod decode;
 mod encode;
 pub(crate) mod merge;
+mod ordered_dict;
 
 pub use annotate::{annotate_node, node_to_python_with_tags};
 pub(crate) use decode::{dict_key_error, fails_to_hash, resolve_tagged, timestamp_to_py};
 pub use decode::{value_to_python_stream, value_to_python_with};
 pub use encode::python_to_value;
 pub(crate) use encode::{
-    bad_serializer_result, datetime_to_value, dict_entries, is_enum, nested_tag_error, numpy_child,
-    repeated_key_error, set_items, validate_tag, ObjectArena,
+    bad_serializer_result, datetime_to_value, dict_entries, dict_table_entries, is_enum,
+    nested_tag_error, numpy_child, repeated_key_error, set_items, validate_tag, ObjectArena,
 };
+pub(crate) use ordered_dict::ordered_dict_type;
 
 /// Build a Python `int` from a big integer literal (see
 /// [`crate::resolver::bigint`]): decimal, or hex, octal or binary as written.

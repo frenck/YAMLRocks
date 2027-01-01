@@ -18,6 +18,7 @@ use crate::limits::MAX_OBJECT_DEPTH;
 use crate::roundtrip::composer::repeated_written_key;
 use crate::typeref;
 
+use super::ordered_dict::ordered_entries;
 use super::EncodeCtx;
 
 /// Strong references to every Python object a [`Value`] tree built by
@@ -91,14 +92,20 @@ impl<'py> ObjectArena<'py> {
             .alloc_extend(list.iter())
     }
 
-    /// Snapshot the entries of a dict.
-    fn dict(&self, dict: &Bound<'py, PyDict>) -> &[(Bound<'py, PyAny>, Bound<'py, PyAny>)] {
+    /// Snapshot the entries of a dict, an `OrderedDict` in its own order.
+    fn dict(
+        &self,
+        dict: &Bound<'py, PyDict>,
+    ) -> PyResult<&[(Bound<'py, PyAny>, Bound<'py, PyAny>)]> {
         if dict.is_empty() {
-            return &[];
+            return Ok(&[]);
         }
 
         let entries = self.entries.get_or_init(Arena::new);
-        with_dict_locked(dict, || entries.alloc_extend(dict.iter()))
+        if let Some(ordered) = ordered_entries(dict)? {
+            return Ok(entries.alloc_extend(ordered));
+        }
+        Ok(with_dict_locked(dict, || entries.alloc_extend(dict.iter())))
     }
 }
 
@@ -116,8 +123,20 @@ pub(crate) fn with_dict_locked<R>(dict: &Bound<'_, PyDict>, walk: impl FnOnce() 
     pyo3::sync::critical_section::with_critical_section(dict, walk)
 }
 
-/// The entries of `dict`, snapshotted while no other thread can change it.
+/// The entries of `dict`, an `OrderedDict` in its own order, snapshotted while no
+/// other thread can change it.
 pub(crate) fn dict_entries<'py>(
+    dict: &Bound<'py, PyDict>,
+) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    match ordered_entries(dict)? {
+        Some(ordered) => Ok(ordered),
+        None => Ok(dict_table_entries(dict)),
+    }
+}
+
+/// The entries of `dict` as its table has them, which for an `OrderedDict` can
+/// be another order than its own. Runs none of the caller's code.
+pub(crate) fn dict_table_entries<'py>(
     dict: &Bound<'py, PyDict>,
 ) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     with_dict_locked(dict, || dict.iter().collect())
@@ -497,7 +516,7 @@ fn dict_to_pairs<'a, 'py>(
     arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
-    let snapshot = arena.dict(obj.cast::<PyDict>()?);
+    let snapshot = arena.dict(obj.cast::<PyDict>()?)?;
     let mut pairs = fallible::with_capacity(snapshot.len())?;
     for (key, val) in snapshot.iter() {
         let key = python_to_value(py, key, arena, ctx)?;

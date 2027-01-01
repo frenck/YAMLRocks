@@ -295,7 +295,7 @@ fn python_to_node_depth_inner(
         // Python code (a key/value's `__float__`, `__index__`, `__str__`, ...),
         // and if that mutates the dict, iterating it live panics ("dictionary
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
-        let snapshot = crate::ffi::convert::dict_entries(dict);
+        let snapshot = crate::ffi::convert::dict_entries(dict)?;
         // Two keys Python tells apart can be the same one to YAML:
         // `YAMLRocksScalar("x")` and `"x"`, `Decimal("0.1")` and `0.1`, or one
         // moment in the hour a daylight saving change repeats, with a named
@@ -378,7 +378,7 @@ pub(crate) fn holds_parsed_node(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool 
             return list.iter().any(|item| holds(&item));
         }
         if let Ok(dict) = dict {
-            return crate::ffi::convert::dict_entries(dict)
+            return crate::ffi::convert::dict_table_entries(dict)
                 .iter()
                 .any(|(_, value)| holds(value));
         }

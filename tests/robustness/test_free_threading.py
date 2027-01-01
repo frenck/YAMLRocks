@@ -201,6 +201,31 @@ def test_dumps_with_represent_of_a_dict_another_thread_resizes_succeeds():
     )
 
 
+def test_dumps_of_an_ordered_dict_another_thread_resizes_succeeds():
+    """dumps of an OrderedDict that other threads resize always succeeds."""
+    _run_scenario(
+        """
+        from collections import OrderedDict
+
+        shared = OrderedDict((f"key{n}", [1, 2, n]) for n in range(200))
+        shared.move_to_end("key0")
+
+        def read():
+            return yamlrocks.dumps(shared)
+
+        def check(result):
+            # What the writers never touch is all there, in the order it has. The
+            # pair they set together can differ here: the update() of an
+            # OrderedDict sets one key after the other.
+            written = yamlrocks.loads(result)
+            kept = [key for key in written if key.startswith("key")]
+            assert kept == [f"key{n}" for n in [*range(1, 200), 0]], kept
+
+        read_while_resized(shared, read, value=lambda n: [1, 2, n], check=check)
+        """
+    )
+
+
 def test_dumps_of_a_set_another_thread_resizes_succeeds():
     """dumps of a set that other threads add to and remove from always succeeds."""
     _run_scenario(

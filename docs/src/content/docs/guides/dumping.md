@@ -371,6 +371,7 @@ lists the built-in mapping:
 | Python type          | YAML output         | Notes                                                   |
 | -------------------- | ------------------- | ------------------------------------------------------- |
 | `dict`               | mapping             | keys in insertion order, or sorted with `OPT_SORT_KEYS` |
+| `OrderedDict`        | mapping             | keys in its own order, after a `move_to_end()` too      |
 | `list`, `tuple`      | sequence            |                                                         |
 | `str`                | scalar              | quoted only when needed                                 |
 | `int`, `float`       | scalar              |                                                         |

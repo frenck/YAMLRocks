@@ -669,7 +669,7 @@ impl<'py> Lower<'py, '_, '_> {
         if let Ok(dict) = obj.cast::<PyDict>() {
             // Snapshot before recursing: `represent` runs arbitrary Python that
             // could mutate the dict mid-walk (which `PyDict_Next` forbids).
-            let entries = dict_entries(dict);
+            let entries = dict_entries(dict)?;
             return self.mapping_node(entries, depth, None, None, in_flow, in_key);
         }
         if let Ok(list) = obj.cast::<PyList>() {

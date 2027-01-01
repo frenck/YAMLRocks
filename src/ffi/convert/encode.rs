@@ -97,14 +97,14 @@ impl<'py> ObjectArena<'py> {
         &self,
         dict: &Bound<'py, PyDict>,
     ) -> PyResult<&[(Bound<'py, PyAny>, Bound<'py, PyAny>)]> {
+        if let Some(ordered) = ordered_entries(dict)? {
+            return Ok(self.entries.get_or_init(Arena::new).alloc_extend(ordered));
+        }
         if dict.is_empty() {
             return Ok(&[]);
         }
 
         let entries = self.entries.get_or_init(Arena::new);
-        if let Some(ordered) = ordered_entries(dict)? {
-            return Ok(entries.alloc_extend(ordered));
-        }
         Ok(with_dict_locked(dict, || entries.alloc_extend(dict.iter())))
     }
 }

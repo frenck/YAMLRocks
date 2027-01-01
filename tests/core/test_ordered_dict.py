@@ -211,6 +211,25 @@ def test_an_entry_the_order_misses_is_still_written():
     assert yamlrocks.dumps(mapping) == b"a: 1\nb: 2\n"
 
 
+@pytest.mark.parametrize("left", [{}, {"b": 2}], ids=["empty", "one-left"])
+@pytest.mark.parametrize(
+    "write",
+    [
+        yamlrocks.dumps,
+        yamlrocks.to_json,
+        lambda value: yamlrocks.dumps(value, represent=lambda _: None),
+    ],
+    ids=["dumps", "to_json", "represent"],
+)
+def test_an_entry_removed_past_the_mapping_raises(write, left):
+    """A key its order still has and the dict has not raises, as `items()` does."""
+    mapping = OrderedDict(a=1, **left)
+    dict.__delitem__(mapping, "a")
+
+    with pytest.raises(KeyError, match="a"):
+        write(mapping)
+
+
 def test_a_self_reference_is_refused():
     """A mapping that holds itself still raises the nesting error."""
     mapping = moved()

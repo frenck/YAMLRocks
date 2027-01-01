@@ -13,6 +13,7 @@ use pyo3::sync::critical_section::with_critical_section2;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyIterator, PyType};
 
+use crate::ffi::errors;
 use crate::{fallible, typeref};
 
 /// The entries of a mapping, in the order they are written.
@@ -55,6 +56,15 @@ pub(super) fn ordered_entries<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Option
     read_in_order(dict, ordered_dict).map(Some)
 }
 
+/// What one walk over an `OrderedDict` read.
+#[derive(Default)]
+struct Walked<'py> {
+    /// The entries as the table has them.
+    table: Entries<'py>,
+    /// The keys in the order of the `OrderedDict`.
+    keys: Vec<Bound<'py, PyAny>>,
+}
+
 /// The entries of `dict`, an instance of `ordered_dict`, in its own order.
 ///
 /// Out of line, to keep the recursive frames of the callers small.
@@ -66,14 +76,16 @@ fn read_in_order<'py>(
 ) -> PyResult<Entries<'py>> {
     let mut attempts = 1;
     loop {
-        let mut keys = Vec::new();
+        let mut walked = Walked::default();
 
-        match walk(dict, ordered_dict, &mut keys) {
-            Ok(table) => return in_order_of(table, &keys),
+        match walk(dict, ordered_dict, &mut walked) {
+            Ok(()) => return in_order_of(walked.table, &walked.keys),
+            // With no key that can raise it, the iterator did.
             Err(error)
-                if keys.is_empty()
+                if walked.keys.is_empty()
                     && attempts < ATTEMPTS
-                    && is_from_iterator(dict.py(), &error) =>
+                    && error.is_instance_of::<PyRuntimeError>(dict.py())
+                    && hash_without_python(&walked.table) =>
             {
                 attempts += 1;
             }
@@ -82,26 +94,21 @@ fn read_in_order<'py>(
     }
 }
 
-/// Whether `error` is the one the iterator itself raises for a changed
-/// `OrderedDict`: "OrderedDict mutated during iteration", or "changed size".
-///
-/// What the `__hash__` of a key raises is the caller's to see. Python code adds a
-/// traceback to it, and a `__hash__` written in C has a text of its own.
-fn is_from_iterator(py: Python<'_>, error: &PyErr) -> bool {
-    error.is_instance_of::<PyRuntimeError>(py)
-        && error.traceback(py).is_none()
-        && error
-            .value(py)
-            .str()
-            .is_ok_and(|text| text.to_string_lossy().starts_with("OrderedDict "))
+/// Whether the keys of `entries` are all known to hash and compare by code of
+/// Python itself, which runs no Python code and raises nothing.
+fn hash_without_python(entries: &Entries<'_>) -> bool {
+    entries
+        .iter()
+        .all(|(key, _)| typeref::is_exact_scalar(key) || typeref::is_str_that_compares_by_text(key))
 }
 
-/// Add the keys of `dict` to `keys`, in the order the iterator of `ordered_dict`
-/// gives them, and return the entries as the table has them.
+/// Read the table and the order of `dict` into `walked`. The order is what the
+/// iterator of `ordered_dict` gives.
 ///
 /// The iterator is called through its slot, which is a plain C API call and runs
 /// no Python code but the `__hash__` and `__eq__` of a key. These can change the
-/// values, so the table is read before the first step.
+/// values, so the table is read before the first step. They cannot run on a grown
+/// stack segment (see [`crate::stack`]), where such a key is refused.
 ///
 /// No other thread can change `dict` during the walk, as both locks the iterator
 /// takes at each step are held throughout. With only that of the `dict` held,
@@ -111,8 +118,8 @@ fn is_from_iterator(py: Python<'_>, error: &PyErr) -> bool {
 fn walk<'py>(
     dict: &Bound<'py, PyDict>,
     ordered_dict: &Bound<'py, PyType>,
-    keys: &mut Vec<Bound<'py, PyAny>>,
-) -> PyResult<Entries<'py>> {
+    walked: &mut Walked<'py>,
+) -> PyResult<()> {
     // SAFETY: `ordered_dict` is a type with an `__iter__`, so the slot is set and
     // holds a `getiterfunc`. `dict` is an instance of that type, and the slot
     // returns a new reference, or null with an exception set.
@@ -124,11 +131,15 @@ fn walk<'py>(
     let mut steps = iterator.clone().cast_into::<PyIterator>()?;
 
     with_critical_section2(&iterator, dict, || {
-        let table = fallible::gather(dict.iter())?;
-        while let Some(key) = steps.next().transpose()? {
-            fallible::push(keys, key)?;
+        walked.table = fallible::gather(dict.iter())?;
+        if crate::stack::on_grown_segment() && !hash_without_python(&walked.table) {
+            return Err(errors::too_deep_to_write());
         }
-        Ok(table)
+
+        while let Some(key) = steps.next().transpose()? {
+            fallible::push(&mut walked.keys, key)?;
+        }
+        Ok(())
     })
 }
 

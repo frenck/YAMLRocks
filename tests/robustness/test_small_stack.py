@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 _DEPTH = 500
 
 _PRELUDE = """
-import dataclasses, datetime, decimal, enum, sys, threading
+import collections, dataclasses, datetime, decimal, enum, sys, threading
 import yamlrocks as Y
 
 DEPTH = int(sys.argv[1])
@@ -46,6 +46,10 @@ class Custom:
 class Indexed(str):
     def __index__(self):
         return 7
+
+class Hashed(str):
+    def __hash__(self):
+        return str.__hash__(self)
 
 def flow(leaf, depth):
     return "[" * depth + leaf + "]" * depth
@@ -122,6 +126,10 @@ _PYTHON_AT_THE_BOTTOM = {
         "Y.dumps(nested(decimal.Decimal('1.5'), depth))",
     ),
     "to_json": ("YAMLRocksUnserializableError", "Y.to_json(nested(Color.RED, depth))"),
+    "ordered_dict_key": (
+        "YAMLRocksUnserializableError",
+        "Y.dumps(nested(collections.OrderedDict({Hashed('a'): 1}), depth))",
+    ),
     "assignment": ("ValueError", "assigned(nested(Custom(), depth))"),
     "assignment_of_a_subclass": ("ValueError", "assigned(nested(Indexed('x'), depth))"),
 }
@@ -138,6 +146,9 @@ _PLAIN_DATA = {
     "to_dict": "to_dict('{a: 1, 2: b}', DEPTH)",
     "to_dict_date": "to_dict('2024-01-15', DEPTH, Y.OPT_TIMESTAMPS)",
     "dumps": "Y.dumps(nested({'a': 1, 2: None, 'b': [1.5, True, 'é']}, DEPTH))",
+    "dumps_ordered_dict": (
+        "Y.dumps(nested(collections.OrderedDict({'a': 1, 2: 'b'}), DEPTH))"
+    ),
     "to_json": "Y.to_json(nested({'a': 1}, DEPTH))",
     "assignment": "assigned(nested({'a': 1, 'b': [1, 'x']}, DEPTH)).to_yaml()",
 }

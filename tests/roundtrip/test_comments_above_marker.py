@@ -63,6 +63,7 @@ def rebuild(source: bytes) -> bytes:
         pytest.param(b"a: |\n  t\n# c\n---\nb: 1\n", id="literal"),
         pytest.param(b"a: |+\n  t\n\n# c\n\n---\nb: 1\n", id="keep-scalar"),
         pytest.param(b"a:\n  b: |\n    t\n  # c\n---\nb: 1\n", id="nested-literal"),
+        pytest.param(b"a: |\n  t\n # c\n---\nb: 1\n", id="left-of-a-literal"),
         pytest.param(b"|\n  t\n# c\n---\nb: 1\n", id="root-literal"),
         pytest.param(b"---\n|\nt\n...\n# c\n---\nb: 1\n", id="unindented-root-literal"),
         pytest.param(b"---\n|\n...\n# c\n---\nb: 1\n", id="empty-root-literal"),
@@ -97,16 +98,10 @@ def test_a_rebuild_keeps_comments_above_a_marker(
             b"# c\n%YAML 1.2\n---\na: 1\n",
             id="below-a-directive",
         ),
-        # A line of blanks and a comment there can be text of the scalar.
-        pytest.param(
-            b"a: |\n  t\n # c\n---\nb: 1\n",
-            b"a: |\n  t\n# c\n---\nb: 1\n",
-            id="left-of-a-text",
-        ),
     ],
 )
 def test_comments_a_rebuild_moves_near_a_marker(source: bytes, expected: bytes) -> None:
-    """A comment moves above a directive, and out of the reach of a text."""
+    """A comment moves above a directive."""
     assert rebuild(source) == expected
 
 
@@ -194,7 +189,7 @@ def test_edits_leave_comments_above_a_marker(
         ),
         pytest.param(
             b"a:\n  b: |\n    t\n---\nb: 1\n   # c\n---\nc: 1\n",
-            b"a:\n  b: |\n    t\n# c\n---\nc: 1\n",
+            b"a:\n  b: |\n    t\n   # c\n---\nc: 1\n",
             id="scalar-that-ends-a-block",
         ),
         pytest.param(

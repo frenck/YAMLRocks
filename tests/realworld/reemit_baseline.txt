@@ -5,4 +5,3 @@
 # byte-for-byte. This is a burn-down list: test_reemits_from_tree fails for a
 # file on it that becomes byte-identical (remove it) and for a file not on it
 # that differs. One ecosystem/repo/path per line, sorted.
-home-assistant/renemarc/.github/stale.yml

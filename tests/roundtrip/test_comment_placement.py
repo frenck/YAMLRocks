@@ -2596,6 +2596,22 @@ def test_a_new_item_in_an_emptied_flow_list_goes_above_its_comments() -> None:
             b"k: [\n    7, # c1\n    b\n  ]\n",
             id="explicit-key",
         ),
+        pytest.param(
+            b"k: [: 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="empty-key",
+        ),
+        pytest.param(
+            b"k: [? , # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7 , # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="empty-key-and-value",
+        ),
     ],
 )
 def test_the_comment_behind_a_pair_without_braces_stays_when_it_is_replaced(

@@ -7245,6 +7245,21 @@ fn settle_header_comment(node: &mut YamlNode) -> bool {
     }
 }
 
+/// The value of `item` when the source wrote it as a pair without braces in
+/// a flow sequence (`[a: 1]`), and it still holds that one pair. Also with an
+/// empty key (`[: 1]`), which a rebuild writes in braces.
+fn value_of_pair_without_braces(item: &YamlNode) -> Option<&YamlNode> {
+    let YamlNodeKind::Mapping(pairs) = &item.kind else {
+        return None;
+    };
+    let [(_, value)] = pairs.as_slice() else {
+        return None;
+    };
+
+    let without_braces = item.compact && item.style == NodeStyle::Flow && item.source().is_none();
+    without_braces.then_some(value)
+}
+
 /// Whether an entry of `node`, at any depth, has `comment` behind it.
 fn holds_inline_comment(node: &YamlNode, comment: Option<&str>) -> bool {
     let has_it = |entry: &YamlNode| {
@@ -7877,8 +7892,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // the directive's.
     let comment_behind_pair = match styling {
         Styling::Wrapping { .. } => None,
-        _ => emit::bare_pair(target)
-            .and_then(|(_, value)| match value.source() {
+        _ => value_of_pair_without_braces(target)
+            .and_then(|value| match value.source() {
                 Some(source) => source.comments.as_deref().cloned(),
                 None => Some(value.to_comments()),
             })

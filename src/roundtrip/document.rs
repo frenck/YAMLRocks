@@ -2565,7 +2565,12 @@ impl YAMLRocksNode {
     /// (`port: 8080  # the http port`). For a block mapping or sequence, whose
     /// value starts on the line below, YAML puts that comment after the key
     /// instead (`servers: # the whole pool`), and it is read there. A sequence
-    /// item written under its own dash (`- # note`) works the same way.
+    /// item written under its own dash (`- # note`) works the same way, and a
+    /// list written on the line of its dash (`- - 1`) moves below the dash to
+    /// make room for one.
+    ///
+    /// A block mapping or sequence at the root of a document has no such
+    /// line: setting a comment on it raises `ValueError`.
     ///
     /// On a value a directive resolved to (`!include*`, `!secret`,
     /// `!env_var`) it is the comment on the directive's line, in the file that
@@ -2593,6 +2598,19 @@ impl YAMLRocksNode {
         // would re-emit its whole file for nothing.
         if emit::written_comments(node).inline == text.as_deref() {
             return Ok(());
+        }
+
+        // A block list or mapping at the root starts on its first entry's
+        // line: there is no line of its own to put a comment behind. One a
+        // directive resolved to is written as that directive, on a line.
+        let has_no_line =
+            self.path.is_empty() && node.source().is_none() && node.is_filled_block_collection();
+        if has_no_line && text.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "cannot set a comment behind a block list or mapping at the root \
+                 of a document: it has no line of its own. Set 'comment_before' \
+                 for a comment above it",
+            ));
         }
 
         let loaded = node.to_comments();

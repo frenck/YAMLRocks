@@ -2604,7 +2604,7 @@ impl RoundTripEmitter {
                     let column = properties_indent.unwrap_or(child);
                     self.emit_properties_below_introducer(item, indent, column);
                     self.emit_block_sequence(s, child);
-                } else if item.compact {
+                } else if compact_first_item(item).is_some() {
                     // A compact nested sequence (`- - 1`) keeps its first item on
                     // this dash line; otherwise it breaks to the next, indented.
                     self.write_indent(child - indent - 1);
@@ -5335,7 +5335,10 @@ fn starts_like_directive_or_marker(text: &str, before_colon: bool) -> bool {
 
 /// The first item of `item` when that is a nested sequence written in the
 /// compact form (`- - 1`), with its first dash on the line of `item`'s own.
-/// The conditions are those `emit_sequence_item_body_inner` writes it under.
+/// This is what `emit_sequence_item_body_inner` decides by.
+///
+/// A comment set behind the dash (`- # note`) takes that line, so the items
+/// go below it. A load never gives a compact sequence such a comment.
 pub(crate) fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
     let YamlNodeKind::Sequence(items) = &item.kind else {
         return None;
@@ -5344,7 +5347,8 @@ pub(crate) fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
         && item.compact
         && item.source().is_none()
         && item.anchor().is_none()
-        && item.tag().is_none();
+        && item.tag().is_none()
+        && item.comments().inline.is_none();
     if on_the_dash_line {
         items.first()
     } else {

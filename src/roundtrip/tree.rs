@@ -8,8 +8,9 @@ use pyo3::types::{PyString, PyTuple};
 use super::anchors::{build_anchor_map, AnchorMap};
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
-    head_comment_text, head_scope_of_first_key, head_scope_of_item, join_foot_comments,
-    node_style_name, HeadScope,
+    head_comment_lines, head_scope_of_first_key, head_scope_of_item, join_comment_lines,
+    join_foot_comments, node_style_name, own_head_of_first_entry, own_lines_below,
+    passes_lines_above_its_dash, shares_its_head, HeadScope,
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
@@ -36,7 +37,8 @@ pub struct YAMLRocksTreeNode {
     #[pyo3(get)]
     comment: Option<String>,
     #[pyo3(get)]
-    comment_before: Option<String>,
+    /// One string for all the nodes that read the same lines.
+    comment_before: Option<Py<PyString>>,
     #[pyo3(get)]
     comment_after: Option<String>,
     #[pyo3(get)]
@@ -137,10 +139,49 @@ pub fn snapshot(
     };
     walk.node(
         root,
-        head_comment_text(written_comments(root), HeadScope::All),
-        false,
-        false,
+        walk.text_of(&head_comment_lines(written_comments(root), HeadScope::All)),
+        &own_lines_below(root),
+        Place::Root,
     )
+}
+
+/// Where a node stands in its parent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The root of the document.
+    Root,
+    /// A mapping value.
+    Value,
+    /// A mapping key.
+    Key,
+    /// A sequence item, and whether it is the first of a block sequence.
+    Item { first_of_block: bool },
+}
+
+impl Place {
+    fn is_item(self) -> bool {
+        matches!(self, Self::Item { .. })
+    }
+
+    /// Whether the first entry of `node`, which stands here, reads the lines
+    /// above the node as the node itself does.
+    fn shares_head(self, node: &YamlNode) -> bool {
+        match self {
+            Self::Root => true,
+            Self::Item { .. } => shares_its_head(node),
+            Self::Value | Self::Key => false,
+        }
+    }
+}
+
+/// The lines the first entries below `item`, a sequence item, hold above
+/// themselves on the line of the item.
+fn lines_below_item(item: &YamlNode) -> Vec<String> {
+    if shares_its_head(item) {
+        own_lines_below(item)
+    } else {
+        Vec::new()
+    }
 }
 
 /// The fixed inputs of one snapshot walk.
@@ -156,16 +197,76 @@ struct Walk<'py, 'doc> {
 }
 
 impl Walk<'_, '_> {
-    /// Snapshot `node`, whose `comment_before` the caller has already resolved
-    /// from its position. `is_sequence_item` decides where the first key of a
-    /// mapping item finds its comments, and `is_key` whether the node is a
-    /// mapping key, the one place an alias can stand for a merge key.
+    /// The text of comment `lines`, as `comment_before` reports it.
+    fn text_of(&self, lines: &[String]) -> Option<Py<PyString>> {
+        join_comment_lines(lines).map(|text| PyString::new(self.py, &text).unbind())
+    }
+
+    /// The text `above` with `more` lines behind it. Without more it is the
+    /// same string, not a copy: a comment above `- - - 1` reads from every
+    /// node on that line, and a copy for each would multiply its size by the
+    /// depth.
+    fn with_lines(
+        &self,
+        above: Option<&Py<PyString>>,
+        more: &[String],
+    ) -> PyResult<Option<Py<PyString>>> {
+        let (Some(above), false) = (above, more.is_empty()) else {
+            return Ok(above
+                .map(|text| text.clone_ref(self.py))
+                .or_else(|| self.text_of(more)));
+        };
+
+        let mut text = above.bind(self.py).to_cow()?.into_owned();
+        for line in more {
+            text.push('\n');
+            text.push_str(line);
+        }
+        Ok(Some(PyString::new(self.py, &text).unbind()))
+    }
+
+    /// The text above the first entry of `collection`, a block collection:
+    /// the lines the collection holds above it, then the entry's `own`, as
+    /// the cursor reads them. `above_collection` is the text above the
+    /// collection itself, which its first entry shares when nothing divides
+    /// the two.
+    fn above_first_entry(
+        &self,
+        collection: &YamlNode,
+        place: Place,
+        above_collection: Option<&Py<PyString>>,
+        (entry, entry_scope): (&YamlNode, HeadScope),
+    ) -> PyResult<Option<Py<PyString>>> {
+        let own = head_comment_lines(written_comments(entry), entry_scope);
+        let shared = place
+            == Place::Item {
+                first_of_block: true,
+            }
+            && shares_its_head(collection);
+        if shared {
+            return self.with_lines(above_collection, &own);
+        }
+
+        let mut lines = head_comment_lines(
+            collection.comments(),
+            head_scope_of_first_key(collection, place.is_item()),
+        );
+        lines.extend(own);
+        Ok(self.text_of(&lines))
+    }
+
+    /// Snapshot `node`, whose `comment_before` the caller has already
+    /// resolved from its position: the text `above` it, and the lines its
+    /// first entries hold `below` it on the same line (see
+    /// [`own_lines_below`]). `place` decides where the first entry of the
+    /// node finds its comments, and whether the node is a mapping key, the
+    /// one place an alias can stand for a merge key.
     fn node(
         &self,
         node: &YamlNode,
-        comment_before: Option<String>,
-        is_sequence_item: bool,
-        is_key: bool,
+        above: Option<Py<PyString>>,
+        below: &[String],
+        place: Place,
     ) -> PyResult<Py<YAMLRocksTreeNode>> {
         crate::stack::guard(|| {
             let py = self.py;
@@ -173,10 +274,39 @@ impl Walk<'_, '_> {
                 YamlNodeKind::Sequence(items) => {
                     let children = items
                         .iter()
-                        .map(|item| {
-                            let before =
-                                head_comment_text(written_comments(item), head_scope_of_item(item));
-                            self.node(item, before, true, false)
+                        .enumerate()
+                        .map(|(index, item)| {
+                            // Above the first item of a block sequence the
+                            // comments are stored on the sequence itself.
+                            let Some(own) = own_head_of_first_entry(node, index) else {
+                                let above_item = self.text_of(&head_comment_lines(
+                                    written_comments(item),
+                                    head_scope_of_item(item),
+                                ));
+                                let below_item = lines_below_item(item);
+                                let place = Place::Item {
+                                    first_of_block: false,
+                                };
+                                return self.node(item, above_item, &below_item, place);
+                            };
+
+                            let above_item =
+                                self.above_first_entry(node, place, above.as_ref(), own)?;
+                            let place_of_item = Place::Item {
+                                first_of_block: true,
+                            };
+                            // What stands below this node on its line starts
+                            // with the item's own lines, and goes on below it.
+                            if place.shares_head(node) && passes_lines_above_its_dash(item) {
+                                let own_lines = head_comment_lines(
+                                    written_comments(item),
+                                    HeadScope::AboveDash,
+                                );
+                                let below_item = below.get(own_lines.len()..).unwrap_or_default();
+                                self.node(item, above_item, below_item, place_of_item)
+                            } else {
+                                self.node(item, above_item, &lines_below_item(item), place_of_item)
+                            }
                         })
                         .collect::<PyResult<Vec<_>>>()?;
                     ("sequence", PyTuple::new(py, children)?.into_any().unbind())
@@ -188,18 +318,22 @@ impl Walk<'_, '_> {
                         .map(|(index, (key, value))| {
                             // Nothing sits above a mapping's first key: its
                             // comments are stored on the mapping itself.
-                            let entry_before = if index == 0 {
-                                head_comment_text(
+                            let above_entry = match own_head_of_first_entry(node, index) {
+                                Some(own) => {
+                                    self.above_first_entry(node, place, above.as_ref(), own)?
+                                }
+                                None if index == 0 => self.text_of(&head_comment_lines(
                                     node.comments(),
-                                    head_scope_of_first_key(node, is_sequence_item),
-                                )
-                            } else {
-                                head_comment_text(key.comments(), HeadScope::All)
+                                    head_scope_of_first_key(node, place.is_item()),
+                                )),
+                                None => self
+                                    .text_of(&head_comment_lines(key.comments(), HeadScope::All)),
                             };
-                            let key_before = head_comment_text(key.comments(), HeadScope::All);
+                            let above_key =
+                                self.text_of(&head_comment_lines(key.comments(), HeadScope::All));
                             Ok((
-                                self.node(key, key_before, false, true)?,
-                                self.node(value, entry_before, false, false)?,
+                                self.node(key, above_key, &[], Place::Key)?,
+                                self.node(value, above_entry, &[], Place::Value)?,
                             ))
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -226,9 +360,9 @@ impl Walk<'_, '_> {
                     tag: node.written_tag().map(str::to_owned),
                     anchor: node.anchor().map(str::to_owned),
                     comment: written_comments(node).inline.map(str::to_owned),
-                    comment_before,
+                    comment_before: self.with_lines(above.as_ref(), below)?,
                     comment_after: join_foot_comments(written_comments(node).foot),
-                    is_merge_key: if is_key {
+                    is_merge_key: if place == Place::Key {
                         is_ast_merge_key(node, &self.anchors)
                     } else {
                         is_written_merge_key(node)

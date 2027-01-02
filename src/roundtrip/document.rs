@@ -6218,6 +6218,12 @@ fn insert_items(
             return Err(stale());
         };
 
+        // The comments a copy brings along are its own, and none that open
+        // a flow sequence.
+        if is_flow {
+            node.own_head_comments();
+        }
+
         // A new first item takes over the blank lines that opened the
         // sequence, as the item that moves up does when the first is deleted.
         if position == 0 {
@@ -6412,6 +6418,12 @@ fn insert_pair(
     let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
         return Err(stale());
     };
+    // The comments a copy brings along are its own, and none that open a
+    // flow mapping.
+    if is_flow {
+        new_key.own_head_comments();
+    }
+
     // A new first pair takes over the blank lines that opened the mapping,
     // as the pair that moves up does when the first is deleted.
     if position == 0 {

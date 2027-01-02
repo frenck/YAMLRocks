@@ -2089,6 +2089,19 @@ impl YamlNode {
         *kept = opening;
     }
 
+    /// Mark the comment lines above this node, which an edit is adding to a
+    /// collection, as its own: a copy brings them along, and they are no
+    /// comments that open the collection it lands in.
+    pub fn own_head_comments(&mut self) {
+        if self.comments().head.is_empty() && self.source().is_none() {
+            return;
+        }
+
+        for comment in self.place_head_comments_mut() {
+            comment.set_by_edit = true;
+        }
+    }
+
     /// The comment lines above this node in the file that holds it, to change
     /// them. For a value an include directive resolved to, those are the
     /// directive's: its own belong to the included file.

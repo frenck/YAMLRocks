@@ -2339,6 +2339,41 @@ def test_a_deleted_flow_item_behind_a_new_first_one_takes_its_comment_along() ->
     assert in_place == rebuilt == b"k: [\n    # c1\n    9,\n    3\n  ]\nz: 1\n"
 
 
+_COPY_INTO_FLOW = b"k: [ # open\n  1,\n  2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
+def test_a_copied_first_flow_item_takes_its_own_comment_along() -> None:
+    """A copy put first and deleted again leaves the list as it was."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(0, doc.node["s"][0])
+        doc["k"].pop(0)
+
+    in_place, rebuilt = _edit_both_ways(_COPY_INTO_FLOW, edit)
+
+    assert in_place == _COPY_INTO_FLOW
+    assert rebuilt == b"k: [\n    # open\n    1,\n    2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
+def test_a_copied_flow_item_that_moves_up_keeps_its_own_comment() -> None:
+    """A copy that becomes the first item brings its comment, and loses it again."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(1, doc.node["s"][0])
+        doc["k"].pop(0)
+
+    document = yamlrocks.loads(_COPY_INTO_FLOW, option=yamlrocks.OPT_ROUND_TRIP)
+    edit(document)
+
+    assert document.to_yaml() == (
+        b"k: [\n    # open\n    # c\n    x,\n    2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+    )
+
+    document["k"].pop(0)
+
+    assert document.to_yaml() == b"k: [ # open\n  2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
 def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
     """An edit that sets the comment above the first item of `k`."""
     return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)

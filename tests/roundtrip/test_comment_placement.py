@@ -2610,6 +2610,42 @@ def test_the_comment_behind_a_pair_without_braces_stays_when_it_is_replaced(
     assert from_tree == rebuilt
 
 
+@pytest.mark.parametrize(
+    ("source", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [a: !include child.yaml, # c1\n  b]\n",
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="comment-behind-the-directive",
+        ),
+        pytest.param(
+            b"k: [a: !include child.yaml,\n  b]\n",
+            b"k: [7,\n  b]\n",
+            b"k: [7,\n  b]\n",
+            id="no-comment-behind-the-directive",
+        ),
+    ],
+)
+def test_a_replaced_pair_takes_no_comment_from_an_included_file(
+    tmp_path: pathlib.Path, source: bytes, in_place: bytes, rebuilt: bytes
+) -> None:
+    """The comment behind the pair is the directive's, not the included value's."""
+    (tmp_path / "child.yaml").write_bytes(b"v # c9\n")
+    doc = yamlrocks.loads(
+        source,
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+    assert doc.to_dict() == {"k": [{"a": "v"}, "b"]}
+
+    doc["k"][0] = 7
+
+    assert doc.to_yaml() == in_place
+    assert reemit.emit_from_tree(doc) == rebuilt
+
+
 def test_a_wrapped_pair_without_braces_takes_its_comment_along() -> None:
     """Set inside a new list, the pair keeps its comment, which is written once."""
     in_place, rebuilt = _edit_both_ways(

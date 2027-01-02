@@ -7855,10 +7855,17 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // the comment behind it on its value. It is the comment of the item all
     // the same, and stays behind what is written there. A pair that is
     // wrapped goes into the new value with it.
+    //
+    // A value an include directive resolved to has the comments of the file
+    // it was read from, which stay in that file: the one behind the pair is
+    // the directive's.
     let comment_behind_pair = match styling {
         Styling::Wrapping { .. } => None,
         _ => emit::bare_pair(target)
-            .map(|(_, value)| value.to_comments())
+            .and_then(|(_, value)| match value.source() {
+                Some(source) => source.comments.as_deref().cloned(),
+                None => Some(value.to_comments()),
+            })
             .filter(|comments| comments.inline.is_some()),
     };
 

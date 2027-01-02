@@ -667,6 +667,17 @@ def test_the_first_entry_of_a_flow_collection_leaves_the_comment_above_it_behind
     assert reemit.emit_both_ways(doc).decode() == expected
 
 
+def test_the_value_of_a_pair_without_braces_brings_the_comment_above_the_pair():
+    """A pair without braces has no bracket of its own, so the comment above it goes along with its value."""
+    doc = load("k: [\n  # note\n  a: 1, 2]\n")
+
+    doc["new"] = doc.node["k"][0]["a"]
+
+    assert doc.node["new"].comment_before == "note"
+    assert doc.to_yaml() == b"k: [\n  # note\n  a: 1, 2]\n# note\nnew: 1\n"
+    assert reemit.emit_from_tree(doc).endswith(b"]\n# note\nnew: 1\n")
+
+
 # Where the copy goes.
 
 

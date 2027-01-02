@@ -534,8 +534,10 @@ impl<'d> Original<'d> {
             return &[];
         };
         // The lines above a collection in brackets are above its `[` or `{`,
-        // not above its first entry.
-        if self.holder_is_in_flow() {
+        // not above its first entry. A pair without braces (`[a: 1]`) has no
+        // `{`: the lines above it are right above its key.
+        let has_brackets = super::value_of_pair_without_braces(holder).is_none();
+        if has_brackets && self.holder_is_in_flow() {
             return &[];
         }
         let first = match &holder.kind {

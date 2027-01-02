@@ -486,9 +486,13 @@ impl<'d> Original<'d> {
     }
 
     /// The comments above the node's key or dash, which stay behind when it is
-    /// copied over an existing key.
-    fn outer_head(&self) -> Vec<HeadComment> {
-        let mut outer = self.head_of_holder().to_vec();
+    /// copied over an existing key. `with_holder` is whether those of the
+    /// collection it is the first entry of are among them.
+    fn outer_head(&self, with_holder: bool) -> Vec<HeadComment> {
+        let mut outer = match with_holder {
+            true => self.head_of_holder().to_vec(),
+            false => Vec::new(),
+        };
         match (self.role, self.holders.last()) {
             (Role::Item, _) => {
                 let own = written_comments(self.node).head;
@@ -512,6 +516,14 @@ impl<'d> Original<'d> {
         outer
     }
 
+    /// Whether the collection the node is an entry of is written between
+    /// brackets (see [`super::enters_flow`]).
+    fn holder_is_in_flow(&self) -> bool {
+        self.holders.iter().fold(false, |in_flow, (holder, _)| {
+            super::enters_flow(holder, in_flow)
+        })
+    }
+
     /// The comments above the node that are those of the collection it is the
     /// first entry of.
     ///
@@ -521,6 +533,13 @@ impl<'d> Original<'d> {
         let Some((holder, 0)) = self.holders.last() else {
             return &[];
         };
+        // The lines above a collection in brackets are above its `[` or `{`,
+        // not above its first entry. A pair without braces (`[a: 1]`) has no
+        // `{`: the lines above it are right above its key.
+        let has_brackets = super::value_of_pair_without_braces(holder).is_none();
+        if has_brackets && self.holder_is_in_flow() {
+            return &[];
+        }
         let first = match &holder.kind {
             YamlNodeKind::Mapping(pairs) => pairs.first().map(|(key, _)| key),
             YamlNodeKind::Sequence(items) => items.first(),
@@ -749,7 +768,14 @@ pub(crate) fn copied_node(
         });
         Vec::new()
     } else {
-        original.outer_head()
+        // The lines above the first entry of the value that is replaced are
+        // that value's, and stay on its place as its other comments do. A
+        // copy of that entry does not bring them a second time.
+        let holder_is_replaced = original
+            .holders
+            .last()
+            .is_some_and(|(holder, _)| site.replaced == Some(address(holder)));
+        original.outer_head(!holder_is_replaced)
     };
 
     // The comments a copy brings along are its own where it lands, and none

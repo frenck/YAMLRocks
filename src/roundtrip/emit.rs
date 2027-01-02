@@ -5338,7 +5338,8 @@ fn starts_like_directive_or_marker(text: &str, before_colon: bool) -> bool {
 /// This is what `emit_sequence_item_body_inner` decides by.
 ///
 /// A comment set behind the dash (`- # note`) takes that line, so the items
-/// go below it. A load never gives a compact sequence such a comment.
+/// go below it, and they stay there for comment lines set below the dash
+/// since. A load gives a compact sequence neither.
 pub(crate) fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
     let YamlNodeKind::Sequence(items) = &item.kind else {
         return None;
@@ -5348,7 +5349,8 @@ pub(crate) fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
         && item.source().is_none()
         && item.anchor().is_none()
         && item.tag().is_none()
-        && item.comments().inline.is_none();
+        && item.comments().inline.is_none()
+        && !item.comments().opens_below_introducer();
     if on_the_dash_line {
         items.first()
     } else {

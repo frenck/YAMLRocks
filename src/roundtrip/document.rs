@@ -2593,7 +2593,14 @@ impl YAMLRocksNode {
         let text = inline_comment_text(text)?;
         let mut doc = write_document(self.root.bind(py))?;
         let in_root = written_in_root(&doc.nodes, &self.path);
-        let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let (root, inner) =
+            split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        // The root of a document, also of one a directory include read: in
+        // its own file that value is the root.
+        let document_root = inner.is_empty()
+            || entry_at(root, inner)
+                .is_some_and(|(container, position)| is_member_document(container, position));
+        let node = descend_mut(root, inner).ok_or_else(stale_node)?;
         // Setting the comment the node already has is no edit: marking it
         // would re-emit its whole file for nothing.
         if emit::written_comments(node).inline == text.as_deref() {
@@ -2604,7 +2611,7 @@ impl YAMLRocksNode {
         // line: there is no line of its own to put a comment behind. One a
         // directive resolved to is written as that directive, on a line.
         let has_no_line =
-            self.path.is_empty() && node.source().is_none() && node.is_filled_block_collection();
+            document_root && node.source().is_none() && node.is_filled_block_collection();
         if has_no_line && text.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "cannot set a comment behind a block list or mapping at the root \

@@ -3315,3 +3315,39 @@ def test_a_comment_behind_an_included_root_goes_on_the_line_of_its_directive(
 
     assert doc.to_yaml() == b"!include part.yaml # note\n"
     assert (tmp_path / "part.yaml").read_bytes() == b"a: 1\n"
+
+
+def test_a_list_stays_below_its_dash_for_a_comment_set_there_since() -> None:
+    """Taking the dash comment off keeps a comment that was set below the dash."""
+    doc = yamlrocks.loads(b"- - 1\n", option=RT)
+    doc.node[0].comment = "dash"
+    doc.node[0][0].comment_before = "keep"
+
+    doc.node[0].comment = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"-\n  # keep\n  - 1\n"
+    assert yamlrocks.loads(output, option=RT).node[0][0].comment_before == "keep"
+
+
+@pytest.mark.parametrize(
+    ("directive", "member"),
+    [("!include_dir_named", "a"), ("!include_dir_list", 0)],
+)
+def test_a_comment_behind_the_root_of_a_directory_member_is_refused(
+    tmp_path: pathlib.Path, directive: str, member: Any
+) -> None:
+    """A block collection that is a whole included file has no line for a comment either."""
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "a.yaml").write_bytes(b"x: 1\n")
+    doc = yamlrocks.loads(
+        f"k: {directive} parts\n".encode(),
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    with pytest.raises(ValueError, match="no line of its own"):
+        doc.node["k"][member].comment = "note"
+
+    assert doc.node["k"][member].comment is None
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [b"x: 1\n"]

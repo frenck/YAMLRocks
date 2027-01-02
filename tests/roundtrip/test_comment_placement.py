@@ -2436,6 +2436,123 @@ def test_a_cleared_opening_comment_stays_gone_next_to_a_new_anchor(
     assert in_place == rebuilt == expected
 
 
+def _delete_all(doc: Any) -> None:
+    """Delete every entry of `k`, the first one first."""
+    entries = doc["k"]
+    is_mapping = isinstance(doc.to_dict()["k"], dict)
+    while len(entries):
+        del entries[next(iter(entries)) if is_mapping else 0]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  1\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n  ]\nz: 1\n",
+            id="list",
+        ),
+        pytest.param(
+            b"k: { # c1\n  a: 1\n  }\nz: 1\n",
+            b"k: {\n    # c1\n  }\nz: 1\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  # c2\n  1, 2\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    # c2\n  ]\nz: 1\n",
+            id="two-lines",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1, # c2\n  # c3\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    # c3\n  ]\nz: 1\n",
+            id="above-the-closing-comment",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1\n  ] # c2\nz: 1\n",
+            b"k: [\n    # c1\n  ] # c2\nz: 1\n",
+            id="next-to-the-comment-behind-the-list",
+        ),
+        pytest.param(
+            b"k: [ #c1\n  1, 2 ]\nz: 1\n",
+            b"k: [\n    #c1\n  ]\nz: 1\n",
+            id="without-a-blank-behind-the-sign",
+        ),
+        pytest.param(
+            b"k: [1,\n  # c1\n  2]\nz: 1\n",
+            b"k: [\n    # c1\n  ]\nz: 1\n",
+            id="taken-over-from-a-later-item",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_collection_outlast_its_entries(
+    source: bytes, expected: bytes
+) -> None:
+    """With every entry deleted, they stand above the closing bracket."""
+    in_place, rebuilt = _edit_both_ways(source, _delete_all)
+
+    assert in_place == rebuilt == expected
+    reloaded = yamlrocks.loads(in_place, option=RT)
+    assert reloaded.to_yaml() == in_place
+
+
+def test_the_comments_of_an_emptied_flow_list_read_from_the_list() -> None:
+    """They are the list's `comment_after`, as for a list loaded empty."""
+    doc = yamlrocks.loads(b"k: [ # c1\n  # c2\n  1\n  ]\n", option=RT)
+
+    del doc["k"][0]
+
+    assert doc.node["k"].comment_after == "c1\nc2"
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert reloaded.node["k"].comment_after == "c1\nc2"
+
+
+def test_a_comment_set_on_the_last_flow_item_goes_with_it() -> None:
+    """A comment an edit set on an item is its own, also on the last one."""
+
+    def edit(doc: Any) -> None:
+        doc.node["k"][0].comment_before = "mine"
+        del doc["k"][0]
+
+    in_place, rebuilt = _edit_both_ways(b"k: [1]\nz: 1\n", edit)
+
+    assert in_place == rebuilt == b"k: []\nz: 1\n"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: setattr(doc.node["k"][0], "anchor", "a"), id="anchor"),
+        pytest.param(
+            lambda doc: setattr(doc.node["k"][0], "comment", "new"), id="comment"
+        ),
+    ],
+)
+def test_an_emptied_flow_list_keeps_its_comments_next_to_another_edit(
+    edit: Callable[[Any], None],
+) -> None:
+    """An edit on record for the last item does not take the comments along."""
+
+    def edits(doc: Any) -> None:
+        edit(doc)
+        del doc["k"][0]
+
+    in_place, rebuilt = _edit_both_ways(b"k: [ # c1\n  1]\nz: 1\n", edits)
+
+    assert in_place == rebuilt == b"k: [\n    # c1\n  ]\nz: 1\n"
+
+
+def test_a_new_item_in_an_emptied_flow_list_goes_above_its_comments() -> None:
+    """The comments stay above the closing bracket when the list is filled again."""
+
+    def edit(doc: Any) -> None:
+        del doc["k"][0]
+        doc["k"].append(2)
+
+    in_place, rebuilt = _edit_both_ways(b"k: [ # c1\n  1\n  ]\nz: 1\n", edit)
+
+    assert in_place == rebuilt == b"k: [\n    2,\n    # c1\n  ]\nz: 1\n"
+
+
 def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
     """An edit that sets the comment above the first item of `k`."""
     return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)

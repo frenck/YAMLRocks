@@ -2089,9 +2089,8 @@ impl YamlNode {
         *kept = opening;
     }
 
-    /// Mark the comment lines above this node, which an edit is adding to a
-    /// collection, as its own: a copy brings them along, and they are no
-    /// comments that open the collection it lands in.
+    /// Mark the comment lines above this node, a copy an edit is placing, as
+    /// its own: they are no comments that open the collection it lands in.
     pub fn own_head_comments(&mut self) {
         if self.comments().head.is_empty() && self.source().is_none() {
             return;

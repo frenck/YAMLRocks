@@ -716,7 +716,7 @@ pub(crate) fn copied_node(
 
     // The key of the original stays with its comments when only its value is
     // wrapped in something else (`doc["a"] = [doc["a"]]`).
-    let outer = if stays_in_place {
+    let mut outer = if stays_in_place {
         landing.wraps_replaced.set(true);
         change_place_comments(&mut copy, |comments| {
             comments.inline = None;
@@ -730,6 +730,14 @@ pub(crate) fn copied_node(
     } else {
         original.outer_head()
     };
+
+    // The comments a copy brings along are its own where it lands, and none
+    // that open a flow collection it becomes the first entry of.
+    copy.own_head_comments();
+    for comment in &mut outer {
+        comment.set_by_edit = true;
+    }
+
     landing.copied.borrow_mut().insert(copy.serial(), outer);
     Ok(copy)
 }

@@ -2553,6 +2553,73 @@ def test_a_new_item_in_an_emptied_flow_list_goes_above_its_comments() -> None:
     assert in_place == rebuilt == b"k: [\n    2,\n    # c1\n  ]\nz: 1\n"
 
 
+@pytest.mark.parametrize(
+    ("source", "index", "value", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [a: 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="scalar",
+        ),
+        pytest.param(
+            b"k: [a: 1, #c1\n  b]\n",
+            0,
+            {"n": 1},
+            b"k: [{n: 1}, #c1\n  b]\n",
+            b"k: [\n    {n: 1}, #c1\n    b\n  ]\n",
+            id="mapping-behind-an-unspaced-comment",
+        ),
+        pytest.param(
+            b"k: [a: 1 # c1\n  , b]\n",
+            0,
+            [1],
+            b"k: [[1] # c1\n  , b]\n",
+            b"k: [\n    [1], # c1\n    b\n  ]\n",
+            id="list-in-front-of-the-comma",
+        ),
+        pytest.param(
+            b"k: [x, a: 1 # c1\n  ]\n",
+            1,
+            7,
+            b"k: [x, 7 # c1\n  ]\n",
+            b"k: [\n    x,\n    7 # c1\n  ]\n",
+            id="last-item",
+        ),
+        pytest.param(
+            b"k: [? a : 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="explicit-key",
+        ),
+    ],
+)
+def test_the_comment_behind_a_pair_without_braces_stays_when_it_is_replaced(
+    source: bytes, index: int, value: Any, in_place: bytes, rebuilt: bytes
+) -> None:
+    """The comment behind `[a: 1, # note` is the item's, whatever is set there."""
+    written, from_tree = _edit_both_ways(
+        source, lambda doc: doc["k"].__setitem__(index, value)
+    )
+
+    assert written == in_place
+    assert from_tree == rebuilt
+
+
+def test_a_wrapped_pair_without_braces_takes_its_comment_along() -> None:
+    """Set inside a new list, the pair keeps its comment, which is written once."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\n",
+        lambda doc: doc["k"].__setitem__(0, [doc.node["k"][0]]),
+    )
+
+    assert in_place == rebuilt == b"k: [[{\n    a: 1 # c1\n  }],\n  b]\n"
+
+
 def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
     """An edit that sets the comment above the first item of `k`."""
     return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)

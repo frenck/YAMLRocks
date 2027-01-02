@@ -5431,7 +5431,7 @@ fn holds_closing_comment(foot: &[FootComment]) -> bool {
 /// comment of the mapping itself, so with one of those it gets them. So does
 /// a pair with an empty key (`[: v]`, `[? ]`): next to other items that form
 /// does not read back everywhere, here included (`[? : , a]`).
-fn bare_pair(item: &YamlNode) -> Option<(&YamlNode, &YamlNode)> {
+pub(super) fn bare_pair(item: &YamlNode) -> Option<(&YamlNode, &YamlNode)> {
     let YamlNodeKind::Mapping(pairs) = &item.kind else {
         return None;
     };

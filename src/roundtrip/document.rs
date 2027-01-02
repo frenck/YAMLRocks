@@ -7851,6 +7851,17 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     let blanks_behind_introducer = target.blanks_behind_introducer().into();
     let blanks_behind_properties = target.blanks_behind_properties().into();
 
+    // A pair written without braces in a flow sequence (`[a: 1, # note`) has
+    // the comment behind it on its value. It is the comment of the item all
+    // the same, and stays behind what is written there. A pair that is
+    // wrapped goes into the new value with it.
+    let comment_behind_pair = match styling {
+        Styling::Wrapping { .. } => None,
+        _ => emit::bare_pair(target)
+            .map(|(_, value)| value.to_comments())
+            .filter(|comments| comments.inline.is_some()),
+    };
+
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
     // around `!include x.yaml` here, which the new value takes over.
@@ -7858,6 +7869,12 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
         Some(source) => source.comments.as_deref().cloned().unwrap_or_default(),
         None => target.take_comments(),
     };
+    if let Some(behind) = comment_behind_pair {
+        position_comments.inline = behind.inline;
+        position_comments.inline_spaces = behind.inline_spaces;
+        position_comments.inline_unspaced = behind.inline_unspaced;
+        position_comments.blanks_behind_inline = behind.blanks_behind_inline;
+    }
     // A tab stays in front of the comment of the value it was loaded with.
     position_comments.blanks_before_inline = Box::default();
     if let Styling::Wrapping { is_item } = styling {

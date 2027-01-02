@@ -3397,8 +3397,7 @@ impl RoundTripEmitter {
 
         // Other parsers take a key without a `?` on one line only, so nothing
         // but the lines the text itself has in the source goes over more.
-        let keeps_lines =
-            explicit || (braces == Braces::Written && self.keeps_key_lines(key, before_colon));
+        let keeps_lines = explicit || (braces == Braces::Written && self.keeps_key_lines(key));
         let outer = self.on_one_line;
         self.on_one_line |= !keeps_lines;
         let key_start = self.buf.len();
@@ -3427,9 +3426,8 @@ impl RoundTripEmitter {
     }
 
     /// Whether the flow mapping key `key` is a text that is written as its
-    /// source, which is over several lines. `before_colon` is `None` for a key
-    /// that goes without a `:`.
-    fn keeps_key_lines(&self, key: &YamlNode, before_colon: Option<&str>) -> bool {
+    /// source, which is over several lines.
+    fn keeps_key_lines(&self, key: &YamlNode) -> bool {
         let YamlNodeKind::Scalar(value, style) = &key.kind else {
             return false;
         };
@@ -3437,13 +3435,6 @@ impl RoundTripEmitter {
             return false;
         };
         if !raw.contains(['\n', '\r']) || !replays_its_source(key, raw) {
-            return false;
-        }
-
-        // The scanner does not take a plain key over lines as one when it has
-        // an anchor or a tag (`{&a b`, `c: 1}`).
-        let has_properties = key.anchor().is_some() || key.tag().is_some();
-        if has_properties && before_colon.is_some() && *style == ScalarStyle::Plain {
             return false;
         }
 

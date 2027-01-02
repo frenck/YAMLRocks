@@ -174,6 +174,12 @@ struct FlowState {
     /// following `:` would pair, measured against [`MAX_IMPLICIT_KEY_CHARS`].
     /// Cleared by the `,`, `?` and `:` indicators.
     key_start: Option<Span>,
+    /// Whether the anchor or tag just scanned stands where an implicit key
+    /// can start. A plain scalar behind it is then that key, and in a flow
+    /// mapping it may run over several lines (`{&a long\n  key: v}`). Without
+    /// properties the scalar itself is scanned as a key. Cleared by the next
+    /// node and by the `,`, `?` and `:` indicators.
+    key_properties: bool,
 }
 
 impl FlowState {
@@ -190,6 +196,7 @@ impl FlowState {
             explicit_key: false,
             prev_json: false,
             key_start: None,
+            key_properties: false,
         }
     }
 
@@ -218,6 +225,7 @@ impl FlowState {
         self.need_sep = false;
         self.explicit_key = false;
         self.prev_json = false;
+        self.key_properties = false;
     }
 
     /// The innermost flow collection closes: back in the enclosing entry, with
@@ -244,6 +252,7 @@ impl FlowState {
         self.need_sep = false;
         self.explicit_key = false;
         self.key_start = None;
+        self.key_properties = false;
     }
 
     /// A node that started on `line` is complete: the next node needs a
@@ -251,6 +260,7 @@ impl FlowState {
     fn finish_node(&mut self, line: u32) {
         self.need_sep = true;
         self.pending_key_line = line;
+        self.key_properties = false;
     }
 
     /// Like [`Self::finish_node`], for a JSON-like node (a quoted scalar or a
@@ -1410,6 +1420,7 @@ impl<'input> Scanner<'input> {
         if self.flow_level > 0 {
             self.flow.explicit_key = true;
             self.flow.key_start = None;
+            self.flow.key_properties = false;
             // A bare `?` is an entry by itself, with an empty key: a `,` can
             // follow it (`{? , b: 1}`).
             self.flow.value_seen = true;
@@ -1431,6 +1442,7 @@ impl<'input> Scanner<'input> {
             }
         }
         self.flow.key_start = None;
+        self.flow.key_properties = false;
 
         if self.flow_level == 0 {
             if let Some(key_start) = self
@@ -1548,6 +1560,7 @@ impl<'input> Scanner<'input> {
             return Err(ScanError::new("expected anchor name", span));
         }
         let name = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
+        self.note_key_properties();
         self.simple_key_allowed = false;
         if self.flow_level == 0 {
             self.property_line = span.line;
@@ -1587,9 +1600,19 @@ impl<'input> Scanner<'input> {
 
     // -- Tags --
 
+    /// Remember that a property in a flow collection stands where an implicit
+    /// key can start (see [`FlowState::key_properties`]). Called before the
+    /// property takes `simple_key_allowed` away.
+    fn note_key_properties(&mut self) {
+        if self.flow_level > 0 && self.simple_key_allowed {
+            self.flow.key_properties = true;
+        }
+    }
+
     fn fetch_tag(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
         self.note_possible_simple_key(span);
+        self.note_key_properties();
         if self.flow_level == 0 {
             self.property_line = span.line;
             self.hold_unindented_node(span, true);
@@ -1808,6 +1831,7 @@ impl<'input> Scanner<'input> {
 
     fn fetch_plain_scalar(&mut self) -> Result<(), ScanError> {
         let was_simple_key_allowed = self.simple_key_allowed;
+        let behind_key_properties = std::mem::take(&mut self.flow.key_properties);
         let start_line = self.reader.line();
         let span = self.reader.span();
         // Captured before scanning: whether a tab preceded this scalar. It only
@@ -1918,8 +1942,12 @@ impl<'input> Scanner<'input> {
         // then meets a `:` was really a new mapping key with no separating comma
         // before it (`{ foo: 1\n bar: 2 }`). An explicit `?` key is exempt: its
         // multi-line content legitimately precedes the `:` value indicator.
+        // So is a key behind its anchor or tag (`{&a long\n key: v}`): the `:`
+        // pairs it as any node in front of it, and a flow sequence refuses
+        // the line break there.
         if self.flow_level > 0
             && !explicit_key_pending
+            && !behind_key_properties
             && self.reader.line() > start_line
             && !self.reader.is_eof()
             && self.reader.peek() == ':'

@@ -3143,6 +3143,47 @@ fn a_flow_sequence_pair_key_must_be_on_one_line() {
     );
 }
 
+/// In a flow mapping a plain key may run over lines, also behind its anchor or
+/// tag: the `:` pairs it like any node in front of it.
+#[test]
+fn a_flow_mapping_key_behind_properties_may_span_lines() {
+    assert_tokens(
+        "{&x !t m\n  n: v}\n",
+        r##"
+        StreamStart 0:0@0
+        FlowMappingStart 0:0@0
+        Anchor "x" 0:1@1
+        Tag "!t" 0:4@4
+        Scalar plain "m n" 0:7@7..12
+        Value 1:3@12
+        Scalar plain "v" 1:5@14..15
+        FlowMappingEnd 1:6@15
+        StreamEnd 2:0@17
+        "##,
+    );
+}
+
+/// Behind properties the rules for what is no key stay as they are: a flow
+/// sequence pair needs its key on one line, and a value that runs into the
+/// next key misses its comma.
+#[test]
+fn properties_do_not_make_a_key_of_other_multi_line_text() {
+    assert_eq!(
+        error("[&x m\n  n: v]\n"),
+        "1:3@9 the implicit key of a flow sequence pair must be on one line"
+    );
+
+    assert_eq!(
+        error("{a: &x b\n  c: d}\n"),
+        "0:7@7 missing ',' between flow collection entries"
+    );
+
+    assert_eq!(
+        error("{\"a\": &x b\n  c: d}\n"),
+        "0:9@9 missing ',' between flow collection entries"
+    );
+}
+
 /// The one-line rule for a pair key counts from where the key ends: a nested
 /// collection that closes on a later line may still be a key there.
 #[test]

@@ -25,6 +25,9 @@ RT = yamlrocks.OPT_ROUND_TRIP
         pytest.param(b"{m\n  n\n  : v}\n", id="colon-on-a-line-of-its-own"),
         pytest.param(b'{"m\n  n":v}\n', id="value-right-behind-the-colon"),
         pytest.param(b"{&x 'm\n  n': v}\n", id="key-with-an-anchor"),
+        pytest.param(b"{&x m\n  n: v, b: *x}\n", id="plain-key-with-an-anchor"),
+        pytest.param(b"{!t m\n  n: v}\n", id="plain-key-with-a-tag"),
+        pytest.param(b"{a: 1, &x !t m\n  n\n  : v}\n", id="plain-key-with-both"),
         pytest.param(b"{m\n  n: !!str o\n  p}\n", id="key-and-value"),
         pytest.param(b"[m\n  n, 'o\n  p']\n", id="items"),
         pytest.param(b"[a: m\n  n]\n", id="value-of-a-pair"),
@@ -93,12 +96,6 @@ def test_a_line_in_the_first_column_stays_there(source: bytes) -> None:
         pytest.param(b'["m\n  n": v]\n', b'["m n": v]\n', id="pair-without-braces"),
         pytest.param(b"{[m\n  n]: v}\n", b"{[m n]: v}\n", id="list-as-key"),
         pytest.param(b"{{m\n  n: 1}: v}\n", b"{{m n: 1}: v}\n", id="mapping-as-key"),
-        # Only the line of its own its `:` has makes this a key.
-        pytest.param(
-            b"{&x m\n  n # c\n  : v}\n",
-            b"{\n    # c\n    &x m n: v\n  }\n",
-            id="plain-key-with-an-anchor",
-        ),
     ],
 )
 def test_a_key_that_takes_one_line_is_joined(source: bytes, expected: bytes) -> None:
@@ -108,6 +105,33 @@ def test_a_key_that_takes_one_line_is_joined(source: bytes, expected: bytes) -> 
     output = reemit.emit_from_tree(doc)
     assert output == expected
     assert yamlrocks.loads(output) == yamlrocks.loads(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"{m\n  n # c\n  : v}\n",
+            b"{\n    # c\n    m\n  n: v\n  }\n",
+            id="plain-key",
+        ),
+        pytest.param(
+            b"{&x m\n  n # c\n  : v}\n",
+            b"{\n    # c\n    &x m\n  n: v\n  }\n",
+            id="plain-key-with-an-anchor",
+        ),
+    ],
+)
+def test_a_key_with_a_comment_behind_it_keeps_its_lines(
+    source: bytes, expected: bytes
+) -> None:
+    """A key keeps its lines when its comment moves above it, with an anchor too."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+    assert output == expected
+    assert yamlrocks.loads(output) == yamlrocks.loads(source)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
 
 
 def test_a_commented_collection_keeps_the_lines_of_a_text() -> None:

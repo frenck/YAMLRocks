@@ -2553,6 +2553,185 @@ def test_a_new_item_in_an_emptied_flow_list_goes_above_its_comments() -> None:
     assert in_place == rebuilt == b"k: [\n    2,\n    # c1\n  ]\nz: 1\n"
 
 
+@pytest.mark.parametrize(
+    ("source", "index", "value", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [a: 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="scalar",
+        ),
+        pytest.param(
+            b"k: [a: 1, #c1\n  b]\n",
+            0,
+            {"n": 1},
+            b"k: [{n: 1}, #c1\n  b]\n",
+            b"k: [\n    {n: 1}, #c1\n    b\n  ]\n",
+            id="mapping-behind-an-unspaced-comment",
+        ),
+        pytest.param(
+            b"k: [a: 1 # c1\n  , b]\n",
+            0,
+            [1],
+            b"k: [[1] # c1\n  , b]\n",
+            b"k: [\n    [1], # c1\n    b\n  ]\n",
+            id="list-in-front-of-the-comma",
+        ),
+        pytest.param(
+            b"k: [x, a: 1 # c1\n  ]\n",
+            1,
+            7,
+            b"k: [x, 7 # c1\n  ]\n",
+            b"k: [\n    x,\n    7 # c1\n  ]\n",
+            id="last-item",
+        ),
+        pytest.param(
+            b"k: [? a : 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="explicit-key",
+        ),
+        pytest.param(
+            b"k: [: 1, # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="empty-key",
+        ),
+        pytest.param(
+            b"k: [? , # c1\n  b]\n",
+            0,
+            7,
+            b"k: [7 , # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="empty-key-and-value",
+        ),
+    ],
+)
+def test_the_comment_behind_a_pair_without_braces_stays_when_it_is_replaced(
+    source: bytes, index: int, value: Any, in_place: bytes, rebuilt: bytes
+) -> None:
+    """The comment behind `[a: 1, # note` is the item's, whatever is set there."""
+    written, from_tree = _edit_both_ways(
+        source, lambda doc: doc["k"].__setitem__(index, value)
+    )
+
+    assert written == in_place
+    assert from_tree == rebuilt
+
+
+@pytest.mark.parametrize(
+    ("source", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [a: !include child.yaml, # c1\n  b]\n",
+            b"k: [7, # c1\n  b]\n",
+            b"k: [\n    7, # c1\n    b\n  ]\n",
+            id="comment-behind-the-directive",
+        ),
+        pytest.param(
+            b"k: [a: !include child.yaml,\n  b]\n",
+            b"k: [7,\n  b]\n",
+            b"k: [7,\n  b]\n",
+            id="no-comment-behind-the-directive",
+        ),
+    ],
+)
+def test_a_replaced_pair_takes_no_comment_from_an_included_file(
+    tmp_path: pathlib.Path, source: bytes, in_place: bytes, rebuilt: bytes
+) -> None:
+    """The comment behind the pair is the directive's, not the included value's."""
+    (tmp_path / "child.yaml").write_bytes(b"v # c9\n")
+    doc = yamlrocks.loads(
+        source,
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+    assert doc.to_dict() == {"k": [{"a": "v"}, "b"]}
+
+    doc["k"][0] = 7
+
+    assert doc.to_yaml() == in_place
+    assert reemit.emit_from_tree(doc) == rebuilt
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            lambda value: [value],
+            b"k: [[\n    1 # c1\n  ],\n  b]\n",
+            id="list",
+        ),
+        pytest.param(
+            lambda value: {"w": value},
+            b"k: [{\n    w: 1 # c1\n  },\n  b]\n",
+            id="mapping",
+        ),
+    ],
+)
+def test_a_wrapped_value_of_a_pair_without_braces_has_its_comment_once(
+    value: Callable[[Any], Any], expected: bytes
+) -> None:
+    """A copy of the pair's value inside the new item brings the comment itself."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\n",
+        lambda doc: doc["k"].__setitem__(0, value(doc.node["k"][0]["a"])),
+    )
+
+    assert in_place == rebuilt == expected
+
+
+def test_a_replaced_pair_keeps_its_comment_next_to_one_that_reads_the_same() -> None:
+    """A copy of another value with the same comment text does not stand in for it."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\nother: 2 # c1\n",
+        lambda doc: doc["k"].__setitem__(0, [doc.node["other"]]),
+    )
+
+    expected = b"k: [\n    [\n      2 # c1\n    ], # c1\n    b\n  ]\nother: 2 # c1\n"
+    assert in_place == rebuilt == expected
+
+
+def test_a_replaced_pair_keeps_its_comment_next_to_a_copied_include(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A comment inside an included file says nothing about the one behind the pair."""
+    (tmp_path / "child.yaml").write_bytes(b"x: 2 # c1\n")
+    doc = yamlrocks.loads(
+        b"k: [a: 1, # c1\n  b]\ninc: !include child.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+
+    doc["k"][0] = [doc.node["inc"]]
+
+    assert doc.to_yaml() == (
+        b"k: [[!include child.yaml], # c1\n  b]\ninc: !include child.yaml\n"
+    )
+    assert reemit.emit_from_tree(doc) == (
+        b"k: [\n    [!include child.yaml], # c1\n    b\n  ]\ninc: !include child.yaml\n"
+    )
+
+
+def test_a_wrapped_pair_without_braces_takes_its_comment_along() -> None:
+    """Set inside a new list, the pair keeps its comment, which is written once."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\n",
+        lambda doc: doc["k"].__setitem__(0, [doc.node["k"][0]]),
+    )
+
+    assert in_place == rebuilt == b"k: [[{\n    a: 1 # c1\n  }],\n  b]\n"
+
+
 def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
     """An edit that sets the comment above the first item of `k`."""
     return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)

@@ -3908,19 +3908,44 @@ impl<'a, 'p> Trail<'a, 'p> {
     /// above all three.
     fn holder(&self) -> usize {
         let mut count = self.steps.len();
-        while count >= 2 {
-            let shared = matches!(self.steps[count - 2], PathSeg::Index(_))
-                && self.first_entry(count).is_some()
-                && self
-                    .first_entry(count - 1)
-                    .is_some_and(|(item, _)| shares_its_head(item));
-            if !shared {
-                break;
-            }
+        while self.shares_lines_of_item_around(count) {
             count -= 1;
         }
 
         count
+    }
+
+    /// Whether the first `count` steps lead to the first entry of a
+    /// collection that is the first item of a block sequence in turn, and
+    /// reads the lines above that item.
+    fn shares_lines_of_item_around(&self, count: usize) -> bool {
+        count >= 2
+            && matches!(self.steps[count - 2], PathSeg::Index(_))
+            && self.first_entry(count).is_some()
+            && self
+                .first_entry(count - 1)
+                .is_some_and(|(item, _)| shares_its_head(item))
+    }
+
+    /// Where a first comment for the cursor goes: how many steps lead to the
+    /// node that holds it, and whether it stands below the dash of that
+    /// node.
+    ///
+    /// It goes on the line right above the cursor's node. Up the entries that
+    /// share that line, a sequence the emitter writes below its own dash
+    /// (`- !tag\n  - 1`) ends it: the line above its first item is below
+    /// that dash.
+    fn place_of_first_comment(&self) -> (usize, bool) {
+        let mut count = self.steps.len();
+        loop {
+            if self.is_first_item_below_the_dash_of_its_sequence(count) {
+                return (count, true);
+            }
+            if !self.shares_lines_of_item_around(count) {
+                return (count, false);
+            }
+            count -= 1;
+        }
     }
 
     /// Whether the head comments a cursor at the first `count` steps reads
@@ -3980,20 +4005,20 @@ impl<'a, 'p> Trail<'a, 'p> {
         Some(lines)
     }
 
-    /// Whether the path leads to the first item of a block sequence that is
-    /// itself a sequence item and starts on a line below its dash, as
-    /// `- !tag\n  - 1` does: the line right above that first item is below
-    /// the dash.
-    fn starts_below_the_dash_of_its_sequence(&self) -> bool {
-        let count = self.steps.len();
-        let [.., PathSeg::Index(_), PathSeg::Index(_)] = self.steps else {
+    /// Whether the first `count` steps lead to the first item of a block
+    /// sequence that is itself a sequence item and is written on a line
+    /// below its dash, as `- !tag\n  - 1` is.
+    fn is_first_item_below_the_dash_of_its_sequence(&self, count: usize) -> bool {
+        let Some([PathSeg::Index(_), PathSeg::Index(_)]) =
+            count.checked_sub(2).map(|start| &self.steps[start..count])
+        else {
             return false;
         };
 
         let sequence = self.nodes[count - 1];
-        !sequence.compact
+        matches!(sequence.kind, YamlNodeKind::Sequence(_))
+            && emit::compact_first_item(sequence).is_none()
             && shares_its_head(sequence)
-            && matches!(sequence.kind, YamlNodeKind::Sequence(_))
             && self.first_entry(count).is_some()
     }
 
@@ -4040,8 +4065,8 @@ struct HeadPlan {
     blank_below_entries: Option<BlankRun>,
     /// Whether the node holds its own lines (see [`Trail::head_is_own`]).
     own: bool,
-    /// Whether a first comment goes below the dash of the sequence around
-    /// the item (see [`Trail::starts_below_the_dash_of_its_sequence`]).
+    /// Whether a first comment goes below the dash of the sequence that
+    /// holds it (see [`Trail::place_of_first_comment`]).
     lands_below_dash: bool,
 }
 
@@ -4054,12 +4079,10 @@ impl HeadPlan {
     fn of(roots: &DocumentTree, path: &[PathSeg]) -> Option<Self> {
         let trail = Trail::new(roots, path)?;
 
-        let lands_below_dash =
-            trail.starts_below_the_dash_of_its_sequence() && trail.lines_above()?.is_empty();
-        let holder = if lands_below_dash {
-            trail.steps.len()
+        let (holder, lands_below_dash) = if trail.lines_above()?.is_empty() {
+            trail.place_of_first_comment()
         } else {
-            trail.holder()
+            (trail.holder(), false)
         };
         let on_first_item = trail.item_with_all_lines_below_its_dash(holder);
         // Lines that stay on their item are replaced there, not cleared.

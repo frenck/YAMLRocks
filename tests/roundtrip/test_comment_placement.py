@@ -2991,8 +2991,23 @@ def test_the_comment_of_a_value_divides_the_lines_once_it_is_a_collection() -> N
         (b"k:\n  - &a\n    - x\n", ("k", 0, 0), b"k:\n  - &a\n    # new\n    - x\n"),
         (b"-\n  - 1\n", (0, 0), b"-\n  # new\n  - 1\n"),
         (b"- - 1\n", (0, 0), b"# new\n- - 1\n"),
+        (b"- !If\n  - a: 1\n", (0, 0, "a"), b"- !If\n  # new\n  - a: 1\n"),
+        (
+            b"k:\n  - - !t\n      - - a: 1\n",
+            ("k", 0, 0, 0, 0, "a"),
+            b"k:\n  - - !t\n      # new\n      - - a: 1\n",
+        ),
+        (b"- - a: 1\n", (0, 0, "a"), b"# new\n- - a: 1\n"),
     ],
-    ids=["below-tag", "below-anchor", "below-bare-dash", "on-the-dash"],
+    ids=[
+        "below-tag",
+        "below-anchor",
+        "below-bare-dash",
+        "on-the-dash",
+        "first-key-below-tag",
+        "deeper-first-key-below-tag",
+        "first-key-on-the-dash",
+    ],
 )
 def test_a_first_comment_lands_right_above_the_first_item(
     source: bytes, path: tuple[Any, ...], expected: bytes
@@ -3182,3 +3197,25 @@ def test_a_list_put_in_a_flow_collection_leaves_the_comment_to_its_place() -> No
     reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
     assert reloaded.node["k"][0].comment_before == "top"
     assert reloaded.node["k"][0][0].comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "expected"),
+    [
+        ("anchor", "a", b"- &a\n  # new\n  - 1\n"),
+        ("tag", "!t", b"- !t\n  # new\n  - 1\n"),
+    ],
+)
+def test_a_first_comment_follows_a_list_an_edit_moved_below_its_dash(
+    attribute: str, value: str, expected: bytes
+) -> None:
+    """An anchor or tag set on a list moves it below its dash, and the comment with it."""
+
+    def edit(doc: Any) -> None:
+        setattr(doc.node[0], attribute, value)
+        doc.node[0][0].comment_before = "new"
+
+    in_place, rebuilt = _edit_both_ways(b"- - 1\n", edit)
+
+    assert in_place == rebuilt == expected
+    assert yamlrocks.loads(in_place, option=RT).node[0][0].comment_before == "new"

@@ -3219,3 +3219,149 @@ def test_a_first_comment_follows_a_list_an_edit_moved_below_its_dash(
 
     assert in_place == rebuilt == expected
     assert yamlrocks.loads(in_place, option=RT).node[0][0].comment_before == "new"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        (b"- - 1\n", (0,), b"- # note\n  - 1\n"),
+        (b"- - - 1\n", (0, 0), b"- - # note\n    - 1\n"),
+        (b"- - - 1\n", (0,), b"- # note\n  - - 1\n"),
+        (b"k:\n- - 1\n  - 2\n- 3\n", ("k", 0), b"k:\n- # note\n  - 1\n  - 2\n- 3\n"),
+        (b"-   - 1\n    - 2\n", (0,), b"- # note\n    - 1\n    - 2\n"),
+        (b"- - 1 # kept\n", (0,), b"- # note\n  - 1 # kept\n"),
+    ],
+    ids=[
+        "list",
+        "inner-list",
+        "outer-list",
+        "below-a-key",
+        "wide",
+        "with-item-comment",
+    ],
+)
+def test_a_comment_set_on_a_list_on_its_dash_moves_the_list_below_it(
+    source: bytes, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """A list on the line of its dash makes room for a comment set on it, and back."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    _cursor(doc, path).comment = "note"
+
+    assert reemit.emit_both_ways(doc) == expected
+    reloaded = yamlrocks.loads(expected, option=RT)
+    assert _cursor(reloaded, path).comment == "note"
+    assert reloaded.to_dict() == yamlrocks.loads(source)
+
+    _cursor(doc, path).comment = None
+
+    assert reemit.emit_both_ways(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"a: 1\n", b"- 1\n", b"&a\n- 1\n", b"--- !t\na: 1\n"],
+    ids=["mapping", "list", "anchored", "tagged"],
+)
+def test_a_comment_behind_a_block_collection_at_the_root_is_refused(
+    source: bytes,
+) -> None:
+    """A block collection at the root has no line for a comment, so setting one raises."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="no line of its own"):
+        doc.node.comment = "note"
+
+    doc.node.comment = None
+
+    assert doc.node.comment is None
+    assert reemit.emit_both_ways(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"x\n", b"x # note\n"),
+        (b"[1]\n", b"[1] # note\n"),
+        (b"{}\n", b"{} # note\n"),
+        (b"|\n  text\n", b"| # note\n  text\n"),
+    ],
+    ids=["scalar", "flow-list", "empty-mapping", "block-scalar"],
+)
+def test_a_comment_behind_a_root_with_a_line_of_its_own_is_written(
+    source: bytes, expected: bytes
+) -> None:
+    """A root that is written on a line takes the comment behind it."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node.comment = "note"
+
+    assert reemit.emit_both_ways(doc) == expected
+    assert yamlrocks.loads(expected, option=RT).node.comment == "note"
+
+
+def test_a_comment_behind_an_included_root_goes_on_the_line_of_its_directive(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A root that an include resolved to is written as the directive, on a line."""
+    (tmp_path / "part.yaml").write_bytes(b"a: 1\n")
+    doc = yamlrocks.loads(
+        b"!include part.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    doc.node.comment = "note"
+
+    assert doc.to_yaml() == b"!include part.yaml # note\n"
+    assert (tmp_path / "part.yaml").read_bytes() == b"a: 1\n"
+
+
+def test_a_list_stays_below_its_dash_for_a_comment_set_there_since() -> None:
+    """Taking the dash comment off keeps a comment that was set below the dash."""
+    doc = yamlrocks.loads(b"- - 1\n", option=RT)
+    doc.node[0].comment = "dash"
+    doc.node[0][0].comment_before = "keep"
+
+    doc.node[0].comment = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"-\n  # keep\n  - 1\n"
+    assert yamlrocks.loads(output, option=RT).node[0][0].comment_before == "keep"
+
+
+@pytest.mark.parametrize(
+    ("directive", "member"),
+    [("!include_dir_named", "a"), ("!include_dir_list", 0)],
+)
+def test_a_comment_behind_the_root_of_a_directory_member_is_refused(
+    tmp_path: pathlib.Path, directive: str, member: Any
+) -> None:
+    """A block collection that is a whole included file has no line for a comment either."""
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "a.yaml").write_bytes(b"x: 1\n")
+    doc = yamlrocks.loads(
+        f"k: {directive} parts\n".encode(),
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    with pytest.raises(ValueError, match="no line of its own"):
+        doc.node["k"][member].comment = "note"
+
+    assert doc.node["k"][member].comment is None
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [b"x: 1\n"]
+
+
+@pytest.mark.parametrize("document", [0, 1])
+def test_a_comment_behind_the_root_of_a_stream_document_is_refused(
+    document: int,
+) -> None:
+    """Each document of a stream loaded as one has a root without a line as well."""
+    source = b"a: 1\n---\nb: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="no line of its own"):
+        doc[document].node.comment = "note"
+
+    assert doc.to_yaml() == source

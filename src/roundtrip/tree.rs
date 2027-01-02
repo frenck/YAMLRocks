@@ -8,9 +8,9 @@ use pyo3::types::{PyString, PyTuple};
 use super::anchors::{build_anchor_map, AnchorMap};
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
-    head_comment_lines, head_scope_of_first_key, head_scope_of_item, join_comment_lines,
-    join_foot_comments, node_style_name, own_head_of_first_entry, own_lines_below,
-    passes_lines_above_its_dash, root_shares_its_head, shares_its_head, HeadScope,
+    enters_flow, head_comment_lines, head_scope_of_first_key, head_scope_of_item,
+    join_comment_lines, join_foot_comments, node_style_name, own_head_of_first_entry,
+    own_lines_below, passes_lines_above_its_dash, root_shares_its_head, shares_its_head, HeadScope,
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
@@ -143,6 +143,7 @@ pub fn snapshot(
         &lines_below_root(root),
         None,
         Place::Root,
+        enters_flow(root, false),
     )
 }
 
@@ -186,9 +187,9 @@ fn lines_below_root(root: &YamlNode) -> Vec<String> {
 }
 
 /// The lines the first entries below `item`, a sequence item, hold above
-/// themselves on the line of the item.
-fn lines_below_item(item: &YamlNode) -> Vec<String> {
-    if shares_its_head(item) {
+/// themselves on the line of the item. None between brackets (`in_flow`).
+fn lines_below_item(item: &YamlNode, in_flow: bool) -> Vec<String> {
+    if shares_its_head(item) && !in_flow {
         own_lines_below(item)
     } else {
         Vec::new()
@@ -274,6 +275,8 @@ impl Walk<'_, '_> {
     /// the same ones, and shares the string. `place` decides where the first
     /// entry of the node finds its comments, and whether the node is a
     /// mapping key, the one place an alias can stand for a merge key.
+    /// `in_flow` is whether the node is written between brackets, where the
+    /// first entry of a collection holds the lines above it itself.
     fn node(
         &self,
         node: &YamlNode,
@@ -281,6 +284,7 @@ impl Walk<'_, '_> {
         below: &[String],
         whole: Option<Py<PyString>>,
         place: Place,
+        in_flow: bool,
     ) -> PyResult<Py<YAMLRocksTreeNode>> {
         crate::stack::guard(|| {
             let py = self.py;
@@ -296,16 +300,27 @@ impl Walk<'_, '_> {
                         .map(|(index, item)| {
                             // Above the first item of a block sequence the
                             // comments are stored on the sequence itself.
-                            let Some(own) = own_head_of_first_entry(node, index) else {
+                            let item_in_flow = enters_flow(item, in_flow);
+                            let first = (!in_flow)
+                                .then(|| own_head_of_first_entry(node, index))
+                                .flatten();
+                            let Some(own) = first else {
                                 let above_item = self.text_of(&head_comment_lines(
                                     written_comments(item),
                                     head_scope_of_item(item),
                                 ));
-                                let below_item = lines_below_item(item);
+                                let below_item = lines_below_item(item, item_in_flow);
                                 let place = Place::Item {
                                     first_of_block: false,
                                 };
-                                return self.node(item, above_item, &below_item, None, place);
+                                return self.node(
+                                    item,
+                                    above_item,
+                                    &below_item,
+                                    None,
+                                    place,
+                                    item_in_flow,
+                                );
                             };
 
                             let above_item =
@@ -329,10 +344,24 @@ impl Walk<'_, '_> {
                                     }
                                     _ => None,
                                 };
-                                self.node(item, above_item, below_item, whole, place_of_item)
+                                self.node(
+                                    item,
+                                    above_item,
+                                    below_item,
+                                    whole,
+                                    place_of_item,
+                                    item_in_flow,
+                                )
                             } else {
-                                let below_item = lines_below_item(item);
-                                self.node(item, above_item, &below_item, None, place_of_item)
+                                let below_item = lines_below_item(item, item_in_flow);
+                                self.node(
+                                    item,
+                                    above_item,
+                                    &below_item,
+                                    None,
+                                    place_of_item,
+                                    item_in_flow,
+                                )
                             }
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -345,7 +374,10 @@ impl Walk<'_, '_> {
                         .map(|(index, (key, value))| {
                             // Nothing sits above a mapping's first key: its
                             // comments are stored on the mapping itself.
-                            let above_entry = match own_head_of_first_entry(node, index) {
+                            let first = (!in_flow)
+                                .then(|| own_head_of_first_entry(node, index))
+                                .flatten();
+                            let above_entry = match first {
                                 Some(own) => {
                                     self.above_first_entry(node, place, above.as_ref(), own)?
                                 }
@@ -359,8 +391,22 @@ impl Walk<'_, '_> {
                             let above_key =
                                 self.text_of(&head_comment_lines(key.comments(), HeadScope::All));
                             Ok((
-                                self.node(key, above_key, &[], None, Place::Key)?,
-                                self.node(value, above_entry, &[], None, Place::Value)?,
+                                self.node(
+                                    key,
+                                    above_key,
+                                    &[],
+                                    None,
+                                    Place::Key,
+                                    enters_flow(key, in_flow),
+                                )?,
+                                self.node(
+                                    value,
+                                    above_entry,
+                                    &[],
+                                    None,
+                                    Place::Value,
+                                    enters_flow(value, in_flow),
+                                )?,
                             ))
                         })
                         .collect::<PyResult<Vec<_>>>()?;

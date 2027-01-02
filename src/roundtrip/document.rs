@@ -3779,7 +3779,7 @@ fn resolve_head<'a>(
         // sequence's, as they are the mapping's above a first key.
         Some((step @ PathSeg::Index(_), parent)) => {
             let parent_node = descend(root, parent)?;
-            if is_first_block_entry(parent_node, step) {
+            if is_first_block_entry(root, parent, parent_node, step) {
                 return Some((parent_node, head_scope_of_parent(parent, parent_node)));
             }
             descend(root, split.inner).map(|node| (node, head_scope_of_item(node)))
@@ -3807,7 +3807,7 @@ fn head_scope_of_parent(parent: &[PathSeg], parent_node: &YamlNode) -> HeadScope
 /// sequence item. Shared by the path-based cursor and the tree snapshot, which
 /// knows the parent while it walks.
 pub(crate) fn head_scope_of_first_key(mapping: &YamlNode, is_sequence_item: bool) -> HeadScope {
-    if is_sequence_item && mapping.inline_before_value {
+    if is_sequence_item && has_comment_on_its_dash(mapping) {
         HeadScope::BelowDash
     } else {
         HeadScope::All
@@ -3817,7 +3817,7 @@ pub(crate) fn head_scope_of_first_key(mapping: &YamlNode, is_sequence_item: bool
 /// The scope for a cursor addressing a sequence item itself. Without a comment
 /// on its dash there is no dividing line, so the item owns its whole block.
 pub(crate) fn head_scope_of_item(item: &YamlNode) -> HeadScope {
-    if emit::written_comments(item).inline_before_value {
+    if has_comment_on_its_dash(item) {
         HeadScope::AboveDash
     } else {
         HeadScope::All
@@ -3833,6 +3833,9 @@ struct Trail<'a, 'p> {
     steps: &'p [PathSeg],
     /// `nodes[count]` is the node the first `count` of `steps` lead to.
     nodes: Vec<&'a YamlNode>,
+    /// `in_flow[count]` is whether that node is written between brackets
+    /// (see [`stands_in_flow`]).
+    in_flow: Vec<bool>,
 }
 
 impl<'a, 'p> Trail<'a, 'p> {
@@ -3841,10 +3844,15 @@ impl<'a, 'p> Trail<'a, 'p> {
         let roots = roots.into();
         let split = split_document(roots, path)?;
 
+        let root = split.document.first()?;
         let mut nodes = Vec::with_capacity(split.inner.len() + 1);
-        nodes.push(split.document.first()?);
-        for step in split.inner {
-            nodes.push(child_ref(nodes[nodes.len() - 1], step)?);
+        let mut in_flow = Vec::with_capacity(split.inner.len() + 1);
+        nodes.push(root);
+        in_flow.push(enters_flow(root, false));
+        for (count, step) in split.inner.iter().enumerate() {
+            let node = child_ref(nodes[count], step)?;
+            nodes.push(node);
+            in_flow.push(enters_flow(node, in_flow[count]));
         }
 
         Some(Self {
@@ -3852,6 +3860,7 @@ impl<'a, 'p> Trail<'a, 'p> {
             path,
             steps: split.inner,
             nodes,
+            in_flow,
         })
     }
 
@@ -3878,6 +3887,10 @@ impl<'a, 'p> Trail<'a, 'p> {
     fn first_entry(&self, count: usize) -> Option<(&'a YamlNode, HeadScope)> {
         let step = self.steps.get(count.checked_sub(1)?)?;
         if matches!(step, PathSeg::KeyNode(_)) {
+            return None;
+        }
+
+        if self.in_flow[count - 1] {
             return None;
         }
 
@@ -3951,7 +3964,7 @@ impl<'a, 'p> Trail<'a, 'p> {
             Some(PathSeg::Index(_)) => shares_its_head(node),
             Some(_) => false,
         };
-        if shares {
+        if shares && !self.in_flow[self.steps.len()] {
             comments.extend(own_comments_below(node));
         }
 
@@ -4070,7 +4083,22 @@ impl HeadPlan {
 /// the item: nothing on its dash divides them, and they are not the lines of
 /// a file it was included from.
 pub(crate) fn shares_its_head(item: &YamlNode) -> bool {
-    !item.inline_before_value && item.source().is_none()
+    !has_comment_on_its_dash(item) && item.source().is_none()
+}
+
+/// Whether `item`, a sequence item, is written with a comment on its dash
+/// and its content below, as `- # note\n  a: 1` is. A loaded item records
+/// that. A block collection that got its comment from an edit does not, and
+/// is written that way all the same: the comment has no other place. Only a
+/// sequence that stays on the line of its dash (`- - 1`) is written without
+/// it.
+fn has_comment_on_its_dash(item: &YamlNode) -> bool {
+    let comments = emit::written_comments(item);
+    let below_its_dash = item.source().is_none()
+        && item.is_filled_block_collection()
+        && emit::compact_first_item(item).is_none();
+
+    comments.inline.is_some() && (comments.inline_before_value || below_its_dash)
 }
 
 /// Whether the first entry of `root`, the root of a document, reads the lines
@@ -4093,6 +4121,10 @@ fn head_sharing_node_mut<'a>(
         Some(PathSeg::Index(_)) => true,
         _ => return None,
     };
+    if stands_in_flow(root, inner) {
+        return None;
+    }
+
     let node = descend_mut(root, inner)?;
     let shares = if is_item {
         shares_its_head(node)
@@ -4218,8 +4250,9 @@ fn resolve_head_mut<'a>(
             }
         }
         Some((step @ PathSeg::Index(_), parent)) => {
+            let in_flow = stands_in_flow(root, parent);
             let parent_node = descend_mut(root, parent)?;
-            if is_first_block_entry(parent_node, step) {
+            if !in_flow && step_position(parent_node, step) == Some(0) {
                 let scope = head_scope_of_parent(parent, parent_node);
                 return Some((parent_node, scope));
             }
@@ -4236,9 +4269,41 @@ fn resolve_head_mut<'a>(
 }
 
 /// Whether `step` lands on the first entry of `collection`, a block
-/// collection. The lines above that entry are the collection's.
-fn is_first_block_entry(collection: &YamlNode, step: &PathSeg) -> bool {
-    collection.style == NodeStyle::Block && step_position(collection, step) == Some(0)
+/// collection that `steps` lead to from `root`. The lines above that entry
+/// are the collection's.
+fn is_first_block_entry(
+    root: &YamlNode,
+    steps: &[PathSeg],
+    collection: &YamlNode,
+    step: &PathSeg,
+) -> bool {
+    !stands_in_flow(root, steps) && step_position(collection, step) == Some(0)
+}
+
+/// Whether the node `steps` lead to from `root` is written between brackets:
+/// it is a flow collection, or it stands inside one. A list or mapping that
+/// an edit put inside a flow collection is written that way whatever its
+/// own style says.
+fn stands_in_flow(root: &YamlNode, steps: &[PathSeg]) -> bool {
+    let mut in_flow = enters_flow(root, false);
+    let mut node = root;
+    for step in steps {
+        let Some(child) = child_ref(node, step) else {
+            break;
+        };
+        in_flow = enters_flow(child, in_flow);
+        node = child;
+    }
+
+    in_flow
+}
+
+/// Whether `node` is written between brackets, given whether the node
+/// around it is (see [`stands_in_flow`]). The content of an include
+/// directive is written in its own file, outside any brackets around the
+/// directive.
+pub(crate) fn enters_flow(node: &YamlNode, in_flow: bool) -> bool {
+    (in_flow && node.source().is_none()) || node.is_flow_collection()
 }
 
 /// The entry at `position` of `collection` with the scope of its own head
@@ -4267,8 +4332,9 @@ fn first_entry_head_mut<'a>(
 ) -> Option<(&'a mut YamlNode, HeadScope)> {
     let (root, inner) = split_document_mut(roots, path)?;
     let (step, parent) = inner.split_last()?;
+    let in_flow = stands_in_flow(root, parent);
     let collection = descend_mut(root, parent)?;
-    if !is_first_block_entry(collection, step) {
+    if in_flow || step_position(collection, step) != Some(0) {
         return None;
     }
 
@@ -8373,11 +8439,6 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     if is_copy {
         copy::adopt_place_comments(&mut new_val, position_comments);
     } else {
-        // A block collection starts on the line below the comment that was
-        // behind the value, which from here on divides the lines above the
-        // place from the ones above its first entry.
-        position_comments.inline_before_value |=
-            position_comments.inline.is_some() && new_val.is_filled_block_collection();
         new_val.adopt_position_from(position_comments);
     }
     new_val.set_starts_below_introducer(starts_below);

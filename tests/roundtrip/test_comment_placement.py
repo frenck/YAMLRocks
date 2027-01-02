@@ -3125,3 +3125,60 @@ def test_the_nodes_around_an_entry_that_became_first_share_its_comment() -> None
         node = node.value[0]
         assert node.comment_before is comment
     assert node.value[0].comment_before == comment
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "written"),
+    [
+        (
+            b"- 0\n# top\n-\n  - 1\n",
+            lambda doc: setattr(doc.node[1], "comment", "kept"),
+            b"- 0\n# top\n- # kept\n  - 1\n",
+        ),
+        (
+            b"s:\n  - 1\nk:\n  - 0\n  # top\n  - 2 # kept\n",
+            lambda doc: doc["k"].__setitem__(1, doc.node["s"]),
+            b"s:\n  - 1\nk:\n  - 0\n  # top\n  - # kept\n    - 1\n",
+        ),
+    ],
+    ids=["comment-set", "copy-assigned"],
+)
+def test_a_comment_an_edit_put_on_a_dash_divides_the_lines(
+    source: bytes, edit: Callable[[Any], Any], written: bytes
+) -> None:
+    """Below a dash that got its comment from an edit, the first item reads nothing."""
+    doc = yamlrocks.loads(source, option=RT)
+    path = (1, 0) if source.startswith(b"-") else ("k", 1, 0)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc) == written
+    assert _cursor(doc, path).comment_before is None
+    assert _tree_node(doc, path).comment_before is None
+    assert _cursor(doc, path[:-1]).comment_before == "top"
+
+
+def test_a_dash_without_its_comment_divides_nothing() -> None:
+    """Once the comment on a dash is taken off, the item reads the lines below it."""
+    doc = yamlrocks.loads(b"- # dash\n  # note\n  a: 1\n", option=RT)
+
+    doc.node[0].comment = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"-\n  # note\n  a: 1\n"
+    assert doc.node[0].comment_before == "note"
+    assert yamlrocks.loads(output, option=RT).node[0].comment_before == "note"
+
+
+def test_a_list_put_in_a_flow_collection_leaves_the_comment_to_its_place() -> None:
+    """The first item of a list assigned inside brackets does not read the place's comment."""
+    doc = yamlrocks.loads(b"k: [\n  # top\n  1\n  ]\n", option=RT)
+
+    doc["k"][0] = [2]
+
+    assert doc.node["k"][0].comment_before == "top"
+    assert doc.node["k"][0][0].comment_before is None
+    assert _tree_node(doc, ("k", 0, 0)).comment_before is None
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert reloaded.node["k"][0].comment_before == "top"
+    assert reloaded.node["k"][0][0].comment_before is None

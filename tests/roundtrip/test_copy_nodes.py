@@ -627,14 +627,44 @@ def test_the_comment_of_a_replaced_value_stays_once_with_a_copy_of_its_first_ent
         assert yamlrocks.loads(output) == data
 
 
-def test_the_first_entry_of_a_flow_collection_leaves_the_comment_above_it_behind():
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            "k:\n  # note\n  [1, 2]\nz: []\n",
+            lambda doc: doc["z"].append(doc.node["k"][0]),
+            "k:\n  # note\n  [1, 2]\nz: [1]\n",
+            id="list-below-a-key",
+        ),
+        pytest.param(
+            "k:\n  # note\n  {a: 1, b: 2}\n",
+            lambda doc: doc.__setitem__("new", doc.node["k"]["a"]),
+            "k:\n  # note\n  {a: 1, b: 2}\nnew: 1\n",
+            id="mapping-below-a-key",
+        ),
+        pytest.param(
+            "- 0\n# note\n- [1, 2]\n",
+            lambda doc: doc.append(doc.node[1][0]),
+            "- 0\n# note\n- [1, 2]\n- 1\n",
+            id="list-item",
+        ),
+        pytest.param(
+            "# note\n[1, 2]\n",
+            lambda doc: doc.append(doc.node[0]),
+            "# note\n[1, 2, 1]\n",
+            id="root",
+        ),
+    ],
+)
+def test_the_first_entry_of_a_flow_collection_leaves_the_comment_above_it_behind(
+    source, edit, expected
+):
     """The comment above a collection in brackets is not one of its first entry."""
-    doc = load("# note\n- [1, 2]\n")
+    doc = load(source)
 
-    doc.append(doc.node[0][0])
+    edit(doc)
 
-    assert doc.node[0][0].comment_before is None
-    assert reemit.emit_both_ways(doc) == b"# note\n- [1, 2]\n- 1\n"
+    assert reemit.emit_both_ways(doc).decode() == expected
 
 
 # Where the copy goes.

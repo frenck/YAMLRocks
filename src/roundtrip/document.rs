@@ -3790,9 +3790,12 @@ fn resolve_head<'a>(
             };
             // The entry the step lands on (see [`child_ref`]). The first
             // pair's head comment lives on the mapping node (nothing sits
-            // above the first key); any later pair carries its own.
+            // above the first key); any later pair carries its own, and so
+            // does the first one between braces.
             let idx = step.position(pairs)?;
-            if idx == 0 {
+            let on_mapping =
+                idx == 0 && !first_key_holds_its_head(parent_node, stands_in_flow(root, parent));
+            if on_mapping {
                 Some((parent_node, head_scope_of_parent(parent, parent_node)))
             } else {
                 Some((&pairs[idx].0, HeadScope::All))
@@ -4281,6 +4284,7 @@ fn resolve_head_mut<'a>(
     match inner.split_last() {
         None => Some((root, HeadScope::All)),
         Some((PathSeg::Key(step), parent)) => {
+            let in_flow = stands_in_flow(root, parent);
             let parent_node = descend_mut(root, parent)?;
             // Mirror [`resolve_head`]: the entry the step lands on, and the
             // first pair's head comment lives on the mapping node.
@@ -4288,7 +4292,7 @@ fn resolve_head_mut<'a>(
                 YamlNodeKind::Mapping(pairs) => step.position(pairs),
                 _ => return None,
             }?;
-            if idx == 0 {
+            if idx == 0 && !first_key_holds_its_head(parent_node, in_flow) {
                 let scope = head_scope_of_parent(parent, parent_node);
                 Some((parent_node, scope))
             } else if let YamlNodeKind::Mapping(pairs) = &mut parent_node.kind {
@@ -4314,6 +4318,16 @@ fn resolve_head_mut<'a>(
         }
         Some((PathSeg::Document { .. }, _)) => None,
     }
+}
+
+/// Whether the first key of `mapping` holds the comment lines above it, given
+/// whether the mapping is written between brackets (`in_flow`).
+///
+/// In a block mapping those lines are the mapping's. Between braces they
+/// stand below the `{`, and the lines of the mapping are the ones above it.
+/// A pair without braces (`[a: 1]`) has no `{` to divide the two.
+pub(crate) fn first_key_holds_its_head(mapping: &YamlNode, in_flow: bool) -> bool {
+    in_flow && value_of_pair_without_braces(mapping).is_none()
 }
 
 /// Whether `step` lands on the first entry of `collection`, a block

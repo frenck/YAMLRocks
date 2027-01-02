@@ -8,9 +8,10 @@ use pyo3::types::{PyString, PyTuple};
 use super::anchors::{build_anchor_map, AnchorMap};
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
-    enters_flow, head_comment_lines, head_scope_of_first_key, head_scope_of_item,
-    join_comment_lines, join_foot_comments, node_style_name, own_head_of_first_entry,
-    own_lines_below, passes_lines_above_its_dash, root_shares_its_head, shares_its_head, HeadScope,
+    enters_flow, first_key_holds_its_head, head_comment_lines, head_scope_of_first_key,
+    head_scope_of_item, join_comment_lines, join_foot_comments, node_style_name,
+    own_head_of_first_entry, own_lines_below, passes_lines_above_its_dash, root_shares_its_head,
+    shares_its_head, HeadScope,
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
@@ -381,10 +382,12 @@ impl Walk<'_, '_> {
                                 Some(own) => {
                                     self.above_first_entry(node, place, above.as_ref(), own)?
                                 }
-                                None if index == 0 => self.text_of(&head_comment_lines(
-                                    node.comments(),
-                                    head_scope_of_first_key(node, place.is_item()),
-                                )),
+                                None if index == 0 && !first_key_holds_its_head(node, in_flow) => {
+                                    self.text_of(&head_comment_lines(
+                                        node.comments(),
+                                        head_scope_of_first_key(node, place.is_item()),
+                                    ))
+                                }
                                 None => self
                                     .text_of(&head_comment_lines(key.comments(), HeadScope::All)),
                             };

@@ -1897,8 +1897,22 @@ impl YamlNode {
         if self.style == NodeStyle::Flow {
             self.hand_over_flow_blanks(&mut removed);
             first_entry_went = self.hand_over_opening_comments(&mut removed);
+            self.keep_opening_comments_in_brackets(&mut removed);
         }
 
+        self.record_entries_removed(unedited, removed, first_entry_went);
+    }
+
+    /// Record the deletion of `removed` for the write in place, as
+    /// [`mark_entries_removed`](Self::mark_entries_removed) says.
+    /// `first_entry_went` is what
+    /// [`hand_over_opening_comments`](Self::hand_over_opening_comments) said.
+    fn record_entries_removed(
+        &mut self,
+        unedited: Option<ReplacedText>,
+        mut removed: Vec<RemovedEntry>,
+        first_entry_went: bool,
+    ) {
         // An entry an edit added was never in the source: without it, the
         // collection is what it was before it came.
         if !removed.is_empty() && removed.iter().all(RemovedEntry::is_added) {
@@ -2057,7 +2071,8 @@ impl YamlNode {
     /// Whatever entry is first now gets them, also one an edit added. An
     /// entry put in front of the first one took them over as well (see
     /// [`take_over_opening_comments`]), so the first entry is always the one
-    /// that has them. Without any entry left they go with the removed one.
+    /// that has them. Without any entry left the collection keeps them (see
+    /// [`keep_opening_comments_in_brackets`](Self::keep_opening_comments_in_brackets)).
     ///
     /// [`take_over_opening_comments`]: Self::take_over_opening_comments
     ///
@@ -2074,6 +2089,37 @@ impl YamlNode {
         let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
         heir.take_over_opening_comments(gone);
         true
+    }
+
+    /// Keep the comments that open this flow collection when its last entry
+    /// is among `removed`: without an entry to be above, they stand above the
+    /// closing bracket, where an empty collection is loaded with them.
+    ///
+    /// Comment lines an edit set on that entry are its own, and go with it.
+    fn keep_opening_comments_in_brackets(&mut self, removed: &mut [RemovedEntry]) {
+        if self.flow_entry_count() > 0 {
+            return;
+        }
+        let Some(gone) = removed.iter_mut().find(|gone| gone.position == 0) else {
+            return;
+        };
+
+        let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
+        if gone.comments().head.is_empty() && gone.source().is_none() {
+            return;
+        }
+        let held = gone.place_head_comments_mut();
+        let (own, opening): (Vec<_>, Vec<_>) = std::mem::take(held)
+            .into_iter()
+            .partition(|comment| comment.set_by_edit);
+        *held = own;
+
+        let kept = opening.into_iter().map(|comment| FootComment {
+            unspaced: comment.unspaced,
+            line_end_blanks: comment.line_end_blanks,
+            ..FootComment::in_brackets(comment.text)
+        });
+        self.foot_comments_mut().splice(0..0, kept);
     }
 
     /// Take the comment lines above `first`, until now the first entry of a

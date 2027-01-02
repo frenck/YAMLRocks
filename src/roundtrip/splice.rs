@@ -666,6 +666,20 @@ impl Splicer<'_> {
         let keeps_an_item = entries
             .iter()
             .any(|entry| !entry.removed && !is_added_entry(*entry));
+
+        // Without an item of its own left, the comments that opened the list
+        // are above the first new item, or without any item above its closing
+        // bracket, unless an edit took them off. The source has them behind
+        // its opening bracket, and is only kept while that reads the same.
+        if !keeps_an_item {
+            let held = match entries.iter().find(|entry| !entry.removed) {
+                Some(first) => emit::written_comments(first.node).head,
+                None => &[],
+            };
+            self.opens_as_the_source_does(held, None, &items, &inner)?;
+            self.closes_as_the_source_does(node, &items, &inner)?;
+        }
+
         if !stays || !keeps_an_item && layout.indentation.is_none() {
             let gone: Vec<Entry<'_>> = entries
                 .iter()
@@ -1046,6 +1060,36 @@ impl Splicer<'_> {
             .map(|comment| (comment.text, comment.unspaced))
             .eq(held
                 .iter()
+                .map(|comment| (&*comment.text, comment.unspaced)));
+        same.then_some(())
+    }
+
+    /// Whether the comment lines above the closing bracket of `node`, a flow
+    /// sequence, are the ones the source has there: those below the line of
+    /// the last of `items`, or with none, below the line of the opening
+    /// bracket. `inner` is what the brackets hold.
+    ///
+    /// A list that lost every item it was loaded with keeps the comments that
+    /// opened it there, which the source has elsewhere.
+    fn closes_as_the_source_does(
+        &self,
+        node: &YamlNode,
+        items: &[FlowItem],
+        inner: &Range<usize>,
+    ) -> Option<()> {
+        let last_end = match items.last() {
+            Some(last) => last.comma.map_or(last.end, |comma| comma + 1),
+            None => inner.start,
+        };
+        let trail = &self.source[last_end..inner.end];
+        let below = &trail[first_line(trail).len()..];
+
+        let held = emit::written_comments(node).foot;
+        let same = comments_in(below)
+            .map(|comment| (comment.text, comment.unspaced))
+            .eq(held
+                .iter()
+                .filter(|comment| comment.is_in_brackets())
                 .map(|comment| (&*comment.text, comment.unspaced)));
         same.then_some(())
     }

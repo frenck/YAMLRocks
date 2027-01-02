@@ -2646,6 +2646,33 @@ def test_a_replaced_pair_takes_no_comment_from_an_included_file(
     assert reemit.emit_from_tree(doc) == rebuilt
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            lambda value: [value],
+            b"k: [[\n    1 # c1\n  ],\n  b]\n",
+            id="list",
+        ),
+        pytest.param(
+            lambda value: {"w": value},
+            b"k: [{\n    w: 1 # c1\n  },\n  b]\n",
+            id="mapping",
+        ),
+    ],
+)
+def test_a_wrapped_value_of_a_pair_without_braces_has_its_comment_once(
+    value: Callable[[Any], Any], expected: bytes
+) -> None:
+    """A copy of the pair's value inside the new item brings the comment itself."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\n",
+        lambda doc: doc["k"].__setitem__(0, value(doc.node["k"][0]["a"])),
+    )
+
+    assert in_place == rebuilt == expected
+
+
 def test_a_wrapped_pair_without_braces_takes_its_comment_along() -> None:
     """Set inside a new list, the pair keeps its comment, which is written once."""
     in_place, rebuilt = _edit_both_ways(

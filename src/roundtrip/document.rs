@@ -7245,6 +7245,22 @@ fn settle_header_comment(node: &mut YamlNode) -> bool {
     }
 }
 
+/// Whether an entry of `node`, at any depth, has `comment` behind it.
+fn holds_inline_comment(node: &YamlNode, comment: Option<&str>) -> bool {
+    let has_it = |entry: &YamlNode| {
+        emit::written_comments(entry).inline == comment || holds_inline_comment(entry, comment)
+    };
+
+    // Grow the native stack on demand. See [`crate::stack`].
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| has_it(key) || has_it(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(has_it),
+        _ => false,
+    })
+}
+
 /// Mark the comments of `node` changed, as [`mark_place_modified`] does.
 /// `loaded` are its comments from before the edit. A node still as it was
 /// loaded keeps its text, so only its comments are written anew (see
@@ -7866,7 +7882,10 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
                 Some(source) => source.comments.as_deref().cloned(),
                 None => Some(value.to_comments()),
             })
-            .filter(|comments| comments.inline.is_some()),
+            .filter(|comments| comments.inline.is_some())
+            // A copy of the pair's value inside the new one brought the
+            // comment along already (`doc["k"][0] = [doc.node["k"][0]["a"]]`).
+            .filter(|comments| !holds_inline_comment(&new_val, comments.inline.as_deref())),
     };
 
     // A value an include directive resolved to carries the comments of the

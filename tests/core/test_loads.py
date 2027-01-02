@@ -81,6 +81,37 @@ def test_flow_mapping_empty_key_is_null_not_swapped():
     assert yamlrocks.loads(b"[: v]") == [{None: "v"}]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"{&x m\n  n: v}\n", {"m n": "v"}),
+        (b"{!!str m\n  n: v}\n", {"m n": "v"}),
+        (b"{&x !!str m\n  n\n  : v}\n", {"m n": "v"}),
+        (b"{a: 1, &x m\n  n: v, b: *x}\n", {"a": 1, "m n": "v", "b": "m n"}),
+        (b"k: [{&x m\n    n: v}]\n", {"k": [{"m n": "v"}]}),
+    ],
+    ids=["anchor", "tag", "both-and-colon-below", "later-entry", "nested"],
+)
+def test_flow_mapping_plain_key_behind_properties_spans_lines(source, expected):
+    """A plain flow-mapping key may run over lines behind an anchor or tag as well."""
+    assert yamlrocks.loads(source) == expected
+    assert yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP).to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (b"[&x m\n  n: v]\n", "flow sequence pair must be on one line"),
+        (b"{a: &x b\n  c: d}\n", "missing ',' between flow collection entries"),
+    ],
+    ids=["pair-in-a-list", "value-running-into-a-key"],
+)
+def test_properties_do_not_make_other_multi_line_text_a_key(source, message):
+    """Behind properties a pair key in a list and a value still follow their own rules."""
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError, match=message):
+        yamlrocks.loads(source)
+
+
 def test_block_mapping_empty_key_is_null():
     """A block-mapping entry with an empty key (`: 1`, `:`) is `{null: ...}`."""
     assert yamlrocks.loads(b": 1") == {None: 1}

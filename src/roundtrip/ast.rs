@@ -2072,36 +2072,21 @@ impl YamlNode {
     /// entry in front of it, or the next one when it is deleted. They go above
     /// the ones this node has.
     ///
-    /// Comment lines an edit set on `first` are its own, and stay on it: the
-    /// ones it was loaded with, which opened the collection, are gone then.
+    /// Comment lines an edit set on `first` are its own, and stay on it.
     pub fn take_over_opening_comments(&mut self, first: &mut Self) {
-        if first.has_edited_head_comments() {
+        let held = first.place_head_comments_mut();
+        if held.iter().all(|comment| comment.set_by_edit) {
             return;
         }
 
-        let mut opening = std::mem::take(first.place_head_comments_mut());
-        if opening.is_empty() {
-            return;
-        }
+        let (own, mut opening): (Vec<_>, Vec<_>) = std::mem::take(held)
+            .into_iter()
+            .partition(|comment| comment.set_by_edit);
+        *held = own;
 
         let kept = self.place_head_comments_mut();
         opening.append(kept);
         *kept = opening;
-    }
-
-    /// Whether an edit changed the comment lines above this node since it was
-    /// loaded.
-    fn has_edited_head_comments(&self) -> bool {
-        let (Some(SourcePlace::Retouched { comments, .. })
-        | Some(SourcePlace::Rewritten { comments, .. })) = self.source_place()
-        else {
-            return false;
-        };
-
-        let texts = |head: &[HeadComment]| -> Vec<Box<str>> {
-            head.iter().map(|comment| comment.text.clone()).collect()
-        };
-        texts(&comments.head) != texts(self.comments().head)
     }
 
     /// The comment lines above this node in the file that holds it, to change
@@ -2786,6 +2771,11 @@ pub struct HeadComment {
     /// behind the anchor and tag there, with the content below. Always `false`
     /// for a comment an edit set.
     pub behind_marker: bool,
+    /// Whether an edit set it on its node, through `comment_before`. Such a
+    /// comment is the node's own. One the node was loaded with can open the
+    /// collection the node is first in, and stays with that collection (see
+    /// [`YamlNode::take_over_opening_comments`]).
+    pub set_by_edit: bool,
 }
 
 impl HeadComment {
@@ -2804,6 +2794,7 @@ impl HeadComment {
             column_offset: 0,
             above_marker: false,
             behind_marker: false,
+            set_by_edit: false,
         }
     }
 
@@ -2822,6 +2813,7 @@ impl HeadComment {
             column_offset: 0,
             above_marker: false,
             behind_marker: false,
+            set_by_edit: false,
         }
     }
 

@@ -2996,6 +2996,7 @@ fn attach_comment_above(
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
         above_marker: false,
         behind_marker: false,
+        set_by_edit: false,
     });
 }
 
@@ -3209,6 +3210,7 @@ fn visit_for_comments_inner(
                 line_end_blanks,
                 above_marker: false,
                 behind_marker: false,
+                set_by_edit: false,
             });
         }
     }
@@ -3253,6 +3255,7 @@ fn visit_for_comments_inner(
                             line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
                             above_marker: false,
                             behind_marker: false,
+                            set_by_edit: false,
                         });
                     } else {
                         state.record_blanks_before_inline(node, comment, context.input);
@@ -6820,7 +6823,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", blanks_before_inline: "", whitespace_before: "" }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", blanks_before_inline: "", whitespace_before: "" }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", blanks_before_inline: "", whitespace_before: "" }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0, above_marker: false, behind_marker: false }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", blanks_before_inline: "", whitespace_before: "" }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0, above_marker: false, behind_marker: false, set_by_edit: false }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", blanks_before_inline: "", whitespace_before: "" }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (

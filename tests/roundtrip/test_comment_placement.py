@@ -2295,6 +2295,25 @@ def test_the_comments_that_open_a_flow_list_stay_around_an_include(
     assert doc.to_yaml() == reemit.emit_from_tree(doc) == expected
 
 
+def test_a_comment_set_on_an_included_first_flow_item_goes_with_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A comment an edit set above an include is that item's, and no opening one."""
+    (tmp_path / "child.yaml").write_bytes(b"# c9\nv\n")
+    doc = yamlrocks.loads(
+        b"k: [ # c1\n  !include child.yaml, 2]\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+
+    doc.node["k"][0].comment_before = "mine"
+    del doc["k"][0]
+
+    assert doc.node["k"][0].comment_before is None
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"k: [\n  2]\n"
+
+
 def test_a_new_first_flow_item_goes_below_the_comments_that_open_its_list() -> None:
     """A new first item takes the opening comments over, in place and rebuilt."""
     in_place, rebuilt = _edit_both_ways(
@@ -2342,8 +2361,8 @@ def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
                 _set_first_comment("changed"),
                 lambda doc: doc["k"].pop(0),
             ],
-            b"k: [\n    # changed\n    1,\n    2\n  ]\n",
-            "changed",
+            b"k: [\n  1,\n  2\n  ]\n",
+            None,
             id="added-changed-and-deleted",
         ),
         pytest.param(
@@ -2359,6 +2378,39 @@ def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
             b"k: [\n    # c1\n    9,\n    1,\n    2\n  ]\n",
             "c1",
             id="added-and-set-without-its-blank",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "comment", "own"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-an-edited-comment-behind-it",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "comment_before", "mine"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-a-comment-of-its-own",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "anchor", "a"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-a-new-anchor",
         ),
         pytest.param(
             b"k: [ # c1\n  1,\n  2\n  ]\n",

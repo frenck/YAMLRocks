@@ -2691,6 +2691,7 @@ impl YAMLRocksNode {
             .into_iter()
             .map(|text| HeadComment {
                 below_introducer,
+                set_by_edit: true,
                 ..HeadComment::above(text)
             })
             .collect();

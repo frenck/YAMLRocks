@@ -78,6 +78,14 @@ struct Entry<'a> {
     removed: bool,
 }
 
+/// Whether the comment lines above an item an edit added are in the source
+/// already, above the place it is written at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadInSource {
+    Yes,
+    No,
+}
+
 /// The comments of a deleted entry, and the text of its scalars.
 #[derive(Default)]
 struct OwnComments<'a> {
@@ -681,13 +689,55 @@ impl Splicer<'_> {
             layout.indentation?;
         }
 
+        // The comments that open the list are the first entry's. Another
+        // entry that is first now took them over, and the source still has
+        // them where they were: the list is written here while the two are
+        // the same. An edit that changed them since is for a rebuild.
+        //
+        // The first entry loaded with the list can have them back from one an
+        // edit put in front of it and took out again. It is checked as well.
+        // With an edit of its own comments on record, that edit is written
+        // with it, over the comments the record says the source holds. Those
+        // are checked then: a record made while a new entry in front of it
+        // had the opening comments does not have them.
+        let first = entries.iter().position(|entry| !entry.removed);
+        if let Some(first) = first {
+            let entry = entries[first];
+            let held = match entry.node.source_place() {
+                Some(
+                    SourcePlace::Retouched { comments, .. }
+                    | SourcePlace::Rewritten { comments, .. },
+                ) if loaded_index[first] == Some(0) => &comments.head[..],
+                _ => emit::written_comments(entry.node).head,
+            };
+            self.opens_as_the_source_does(held, loaded_index[first], &items, &inner)?;
+        }
+
         let column = node.span.column as usize;
         let mut kept_before: Option<usize> = None;
         for (position, &entry) in entries.iter().enumerate() {
             let Some(index) = loaded_index[position] else {
+                // A new item in front of all that stay, or in a list with
+                // items that share a line, is written right in front of the
+                // next one that stays. Comment lines above that one, which
+                // are its own, would end up above the new item.
+                let lands_at_next = kept_before.is_none() || layout.indentation.is_none();
+                if let Some(next) = kept_after[position].filter(|_| lands_at_next) {
+                    if !self.comment_lines_above_item(&items, next)?.is_empty() {
+                        return None;
+                    }
+                }
+
                 let next = kept_after[position].map(|next| &items[next]);
                 let before = kept_before.map(|kept| &items[kept]);
-                self.write_flow_item(entry, before, next, stays_after[position], &layout)?;
+                // A new first item took over the comments that open the
+                // list, which the source has above it already.
+                let head = match first == Some(position) {
+                    true => HeadInSource::Yes,
+                    false => HeadInSource::No,
+                };
+                let followed = stays_after[position];
+                self.write_flow_item(entry, before, next, followed, head, &layout)?;
                 continue;
             };
 
@@ -772,13 +822,15 @@ impl Splicer<'_> {
     /// Write `entry`, an item an edit added to a flow sequence laid out as
     /// `layout`, given the item that stays `before` it and the first one
     /// that stays after it, `next`, among those loaded with the list.
-    /// `followed` says that anything at all stays after it.
+    /// `followed` says that anything at all stays after it, and `head`
+    /// whether its comment lines are in the source above it already.
     fn write_flow_item(
         &mut self,
         entry: Entry<'_>,
         before: Option<&FlowItem>,
         next: Option<&FlowItem>,
         followed: bool,
+        head: HeadInSource,
         layout: &FlowLayout<'_>,
     ) -> Option<()> {
         let source = self.source;
@@ -792,7 +844,7 @@ impl Splicer<'_> {
                     (None, Some(next)) => line_start_of(source, next.start),
                     (None, None) => self.copied,
                 };
-                let text = self.flow_item_text(entry, indentation == 0)?;
+                let text = self.flow_item_text(entry, indentation == 0, head)?;
                 self.copy_up_to(at)?;
                 self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
@@ -815,7 +867,7 @@ impl Splicer<'_> {
                         .chars()
                         .next_back()
                         .is_none_or(|before| matches!(before, '\n' | '\r'));
-                    let text = self.flow_item_text(entry, opens_line)?;
+                    let text = self.flow_item_text(entry, opens_line, head)?;
                     if stands_behind_line_tab(source, next.start) {
                         return None;
                     }
@@ -827,7 +879,7 @@ impl Splicer<'_> {
                 // left out there.
                 None => {
                     let opens_line = layout.separator.ends_with(['\n', '\r']);
-                    let text = self.flow_item_text(entry, opens_line)?;
+                    let text = self.flow_item_text(entry, opens_line, head)?;
                     self.copy_up_to(self.copied.max(before?.end))?;
                     self.output.extend_from_slice(layout.separator.as_bytes());
                     self.output.extend_from_slice(&text);
@@ -893,7 +945,7 @@ impl Splicer<'_> {
             } else {
                 layout.separator
             };
-            let item = self.flow_item_text(*entry, ends_line(in_front))?;
+            let item = self.flow_item_text(*entry, ends_line(in_front), HeadInSource::No)?;
             self.room_for(&mut text, in_front.len() + item.len())?;
             text.extend_from_slice(in_front.as_bytes());
             text.extend_from_slice(&item);
@@ -923,31 +975,79 @@ impl Splicer<'_> {
     /// The text of `entry`, an item an edit added to a flow sequence, as
     /// written between its commas. `None` for one that would not fit within
     /// a line, or has comments of its own, which need lines of their own.
-    fn flow_item_text(&self, entry: Entry<'_>, opens_line: bool) -> Option<Vec<u8>> {
+    /// Comment lines above it that are in the source already (`head`) are
+    /// left out of the text.
+    fn flow_item_text(
+        &self,
+        entry: Entry<'_>,
+        opens_line: bool,
+        head: HeadInSource,
+    ) -> Option<Vec<u8>> {
         let comments = entry.node.comments();
         if entry.key.is_some()
-            || !comments.head.is_empty()
+            || (!comments.head.is_empty() && head == HeadInSource::No)
             || comments.inline.is_some()
             || !comments.foot.is_empty()
         {
             return None;
         }
 
+        let without_head;
+        let node = match comments.head.is_empty() {
+            true => entry.node,
+            false => {
+                let mut copy = entry.node.clone();
+                copy.set_head_comments(Vec::new());
+                without_head = copy;
+                &without_head
+            }
+        };
+
         // What opens with a document marker is written as if it opens a
         // line, which quotes it: where the item lands can differ from where
         // the source had its neighbours, once others were cut.
-        let mut text = self.emitted(emit::emit_flow_item(
-            entry.node,
-            self.null_style,
-            opens_line,
-        ))?;
+        let mut text = self.emitted(emit::emit_flow_item(node, self.null_style, opens_line))?;
         if !opens_line && has_marker_line(&text) {
-            text = self.emitted(emit::emit_flow_item(entry.node, self.null_style, true))?;
+            text = self.emitted(emit::emit_flow_item(node, self.null_style, true))?;
         }
         if has_marker_line(&text) {
             return None;
         }
         (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
+    }
+
+    /// Whether `held`, the comment lines above the first entry of a flow
+    /// sequence now, are the ones the source has for it: those between the
+    /// opening bracket and the first of `items`, which open the list, and
+    /// for an entry loaded with the list, as the item at `loaded` of `items`,
+    /// the lines above that item as well. `inner` is what the brackets hold.
+    fn opens_as_the_source_does(
+        &self,
+        held: &[HeadComment],
+        loaded: Option<usize>,
+        items: &[FlowItem],
+        inner: &Range<usize>,
+    ) -> Option<()> {
+        let Some(first) = items.first() else {
+            return Some(());
+        };
+
+        let opening = comments_in(&self.source[inner.start..first.start]);
+        let own = match loaded {
+            Some(index) => {
+                let lines = self.comment_lines_above_item(items, index)?;
+                comments_in(&self.source[lines])
+            }
+            None => comments_in(""),
+        };
+
+        let same = opening
+            .chain(own)
+            .map(|comment| (comment.text, comment.unspaced))
+            .eq(held
+                .iter()
+                .map(|comment| (&*comment.text, comment.unspaced)));
+        same.then_some(())
     }
 
     /// Where the items `loaded` of a flow sequence, those it was loaded with,
@@ -4167,6 +4267,14 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
     }
     lines.reverse();
     lines
+}
+
+/// The comments on the lines of `gap`, a part of a flow collection that
+/// holds only blanks and comments.
+fn comments_in(gap: &str) -> impl Iterator<Item = CommentText<'_>> {
+    gap.split(['\n', '\r'])
+        .filter_map(|line| line.split_once('#'))
+        .map(|(_, behind_sign)| CommentText::split(behind_sign))
 }
 
 /// Whether `node` was loaded with comment lines above it that an edit replaced

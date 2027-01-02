@@ -2163,6 +2163,388 @@ def test_a_copy_brings_every_comment_once(
     assert _comments_in(in_place) == sorted(_comments_in(source) + copied)
 
 
+@pytest.mark.parametrize(
+    ("source", "deleted", "in_place", "rebuilt"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\nz: 1\n",
+            [0],
+            b"k: [ # c1\n  2\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    2\n  ]\nz: 1\n",
+            id="list",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  # c2\n  1, 2, 3]\nz: 1\n",
+            [0, 0],
+            b"k: [ # c1\n  # c2\n  3]\nz: 1\n",
+            b"k: [\n    # c1\n    # c2\n    3\n  ]\nz: 1\n",
+            id="list-twice",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  # c2\n  2\n  ]\nz: 1\n",
+            [0],
+            b"k: [ # c1\n  # c2\n  2\n  ]\nz: 1\n",
+            b"k: [\n    # c1\n    # c2\n    2\n  ]\nz: 1\n",
+            id="above-the-comments-of-the-next-item",
+        ),
+        pytest.param(
+            b"k: { # c1\n  a: 1,\n  b: 2\n  }\nz: 1\n",
+            ["a"],
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"k: {\n  # c1\n  a: 1, b: 2}\nz: 1\n",
+            ["a"],
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            b"k: {\n    # c1\n    b: 2\n  }\nz: 1\n",
+            id="mapping-on-one-line",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_collection_stay_with_it(
+    source: bytes, deleted: list[Any], in_place: bytes, rebuilt: bytes
+) -> None:
+    """Deleting the first entry leaves the comments above it to the next one."""
+
+    def edit(doc: Any) -> None:
+        for key in deleted:
+            del doc["k"][key]
+
+    assert _edit_both_ways(source, edit) == (in_place, rebuilt)
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda items: (
+                items.append(8),
+                items.append(9),
+                items.pop(0),
+                items.pop(0),
+            ),
+            [8, 9],
+            id="two-added-behind-it",
+        ),
+        pytest.param(
+            lambda items: (items.insert(1, 9), items.pop(0)),
+            [9, 2],
+            id="one-added-behind-it",
+        ),
+        pytest.param(
+            lambda items: (items.insert(1, 9), items.pop(0), items.pop(1)),
+            [9],
+            id="one-added-behind-it-and-the-next-deleted",
+        ),
+        pytest.param(
+            lambda items: (items.insert(0, 9), items.pop(1)),
+            [9, 2],
+            id="one-added-in-front-of-it",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_list_go_to_an_added_item(
+    edit: Callable[[Any], Any], expected: list[int]
+) -> None:
+    """An item an edit added takes the opening comments over when it is first."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  1,\n  2\n  ]\nz: 1\n", lambda doc: edit(doc["k"])
+    )
+
+    items = [b"%d" % item for item in expected]
+    assert in_place == b"k: [ # c1\n  " + b",\n  ".join(items) + b"\n  ]\nz: 1\n"
+    assert (
+        rebuilt == b"k: [\n    # c1\n    " + b",\n    ".join(items) + b"\n  ]\nz: 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "data", "expected"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  !include child.yaml, 2]\n",
+            {"k": ["v", 2]},
+            b"k: [\n    # c1\n    2\n  ]\n",
+            id="deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1, !include child.yaml]\n",
+            {"k": [1, "v"]},
+            b"k: [\n    # c1\n    !include child.yaml\n  ]\n",
+            id="next",
+        ),
+    ],
+)
+def test_the_comments_that_open_a_flow_list_stay_around_an_include(
+    tmp_path: pathlib.Path, source: bytes, data: dict[str, Any], expected: bytes
+) -> None:
+    """An included item hands over and takes the comments of the file it is in."""
+    (tmp_path / "child.yaml").write_bytes(b"# c9\nv\n")
+    doc = yamlrocks.loads(
+        source,
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+    assert doc.to_dict() == data
+
+    del doc["k"][0]
+
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == expected
+
+
+def test_a_comment_set_on_an_included_first_flow_item_goes_with_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A comment an edit set above an include is that item's, and no opening one."""
+    (tmp_path / "child.yaml").write_bytes(b"# c9\nv\n")
+    doc = yamlrocks.loads(
+        b"k: [ # c1\n  !include child.yaml, 2]\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+
+    doc.node["k"][0].comment_before = "mine"
+    del doc["k"][0]
+
+    assert doc.node["k"][0].comment_before is None
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"k: [\n  2]\n"
+
+
+def test_a_new_first_flow_item_goes_below_the_comments_that_open_its_list() -> None:
+    """A new first item takes the opening comments over, in place and rebuilt."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  # c2\n  1,\n  2\n  ]\nz: 1\n", lambda doc: doc["k"].insert(0, 9)
+    )
+
+    assert in_place == b"k: [ # c1\n  # c2\n  9,\n  1,\n  2\n  ]\nz: 1\n"
+    assert rebuilt == b"k: [\n    # c1\n    # c2\n    9,\n    1,\n    2\n  ]\nz: 1\n"
+
+
+def test_a_deleted_flow_item_behind_a_new_first_one_takes_its_comment_along() -> None:
+    """Only the first item's comments open the list, whatever was added in front."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(0, 9)
+        doc["k"].pop(1)
+        doc["k"].pop(1)
+
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [ # c1\n  1,\n  # c2\n  2, 3]\nz: 1\n", edit
+    )
+
+    assert in_place == rebuilt == b"k: [\n    # c1\n    9,\n    3\n  ]\nz: 1\n"
+
+
+_COPY_INTO_FLOW = b"k: [ # open\n  1,\n  2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
+def test_a_copied_first_flow_item_takes_its_own_comment_along() -> None:
+    """A copy put first and deleted again leaves the list as it was."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(0, doc.node["s"][0])
+        doc["k"].pop(0)
+
+    in_place, rebuilt = _edit_both_ways(_COPY_INTO_FLOW, edit)
+
+    assert in_place == _COPY_INTO_FLOW
+    assert rebuilt == b"k: [\n    # open\n    1,\n    2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
+def test_a_copied_flow_item_that_moves_up_keeps_its_own_comment() -> None:
+    """A copy that becomes the first item brings its comment, and loses it again."""
+
+    def edit(doc: Any) -> None:
+        doc["k"].insert(1, doc.node["s"][0])
+        doc["k"].pop(0)
+
+    document = yamlrocks.loads(_COPY_INTO_FLOW, option=yamlrocks.OPT_ROUND_TRIP)
+    edit(document)
+
+    assert document.to_yaml() == (
+        b"k: [\n    # open\n    # c\n    x,\n    2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+    )
+
+    document["k"].pop(0)
+
+    assert document.to_yaml() == b"k: [ # open\n  2\n  ]\ns:\n  # c\n  - x\n  - y\n"
+
+
+def test_a_copy_assigned_to_a_flow_key_takes_its_own_comment_along() -> None:
+    """A copy set under a new key, moved up and deleted, leaves no comment behind."""
+    source = b"k: {a: 1}\ns:\n  # copied\n  - x\n  - y\n"
+
+    def edit(doc: Any) -> None:
+        doc["k"]["b"] = doc.node["s"][0]
+        doc["k"]["c"] = 3
+        del doc["k"]["a"]
+        del doc["k"]["b"]
+
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == b"k: {c: 3}\ns:\n  # copied\n  - x\n  - y\n"
+
+
+def test_a_copy_that_replaces_a_flow_item_leaves_the_opening_comment() -> None:
+    """A copy set in place of an item, moved up and deleted, takes only its own."""
+
+    def edit(doc: Any) -> None:
+        doc["k"][1] = doc.node["s"][0]
+        doc["k"].pop(0)
+        doc["k"].pop(0)
+
+    document = yamlrocks.loads(_COPY_INTO_FLOW, option=yamlrocks.OPT_ROUND_TRIP)
+    document["k"].append(3)
+    edit(document)
+
+    assert [node.comment_before for node in document.node["k"]] == ["open"]
+
+
+def _anchor_the_list(doc: Any) -> None:
+    """Set an anchor on `k`, then put a new first item without comment and drop it."""
+    doc.node["k"].anchor = "a"
+    doc["k"].insert(0, 9)
+    doc.node["k"][0].comment_before = None
+    doc["k"].pop(0)
+
+
+def _anchor_the_first_item(doc: Any) -> None:
+    """As `_anchor_the_list`, with the anchor on the item that is first again."""
+    doc["k"].insert(0, 9)
+    doc.node["k"][1].anchor = "a"
+    doc.node["k"][0].comment_before = None
+    doc["k"].pop(0)
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(_anchor_the_list, b"k: &a [\n  1,\n  2\n  ]\n", id="list"),
+        pytest.param(_anchor_the_first_item, b"k: [\n  &a 1,\n  2\n  ]\n", id="item"),
+    ],
+)
+def test_a_cleared_opening_comment_stays_gone_next_to_a_new_anchor(
+    edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """An anchor edit on record does not bring back a comment an edit took off."""
+    in_place, rebuilt = _edit_both_ways(b"k: [ # open\n  1,\n  2\n  ]\n", edit)
+
+    assert in_place == rebuilt == expected
+
+
+def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
+    """An edit that sets the comment above the first item of `k`."""
+    return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)
+
+
+@pytest.mark.parametrize(
+    ("source", "edits", "in_place", "comment"),
+    [
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), lambda doc: doc["k"].pop(0)],
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            "c1",
+            id="added-and-deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [
+                lambda doc: doc["k"].insert(0, 9),
+                _set_first_comment("changed"),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [\n  1,\n  2\n  ]\n",
+            None,
+            id="added-changed-and-deleted",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), _set_first_comment(None)],
+            b"k: [\n  9,\n  1,\n  2\n  ]\n",
+            None,
+            id="added-and-taken-off",
+        ),
+        pytest.param(
+            b"k: [ #  c1\n  1,\n  2\n  ]\n",
+            [lambda doc: doc["k"].insert(0, 9), _set_first_comment("c1")],
+            b"k: [\n    # c1\n    9,\n    1,\n    2\n  ]\n",
+            "c1",
+            id="added-and-set-without-its-blank",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "comment", "own"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-an-edited-comment-behind-it",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "comment_before", "mine"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-a-comment-of-its-own",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2,\n  3\n  ]\n",
+            [
+                lambda doc: setattr(doc.node["k"][1], "anchor", "a"),
+                lambda doc: doc["k"].pop(0),
+                lambda doc: doc["k"].pop(0),
+            ],
+            b"k: [ # c1\n  3\n  ]\n",
+            "c1",
+            id="through-an-item-with-a-new-anchor",
+        ),
+        pytest.param(
+            b"k: [ # c1\n  1,\n  2\n  ]\n",
+            [_set_first_comment("mine"), lambda doc: doc["k"].pop(0)],
+            b"k: [\n  2\n  ]\n",
+            None,
+            id="set-on-the-first-item-and-deleted",
+        ),
+    ],
+)
+def test_the_first_flow_item_reads_back_with_the_comments_it_has(
+    source: bytes,
+    edits: list[Callable[[Any], Any]],
+    in_place: bytes,
+    comment: str | None,
+) -> None:
+    """What is written in place has the opening comments the first item holds."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    for edit in edits:
+        edit(doc)
+
+    assert doc.node["k"][0].comment_before == comment
+    assert doc.to_yaml() == in_place
+    for output in (in_place, reemit.emit_from_tree(doc)):
+        assert yamlrocks.loads(output, option=RT).node["k"][0].comment_before == comment
+
+
+def test_the_next_flow_item_holds_the_comments_that_open_its_list() -> None:
+    """After the first item is deleted, the comments above it read from the next."""
+    doc = yamlrocks.loads(b"k: [ # open\n  1,\n  # own\n  2\n  ]\n", option=RT)
+
+    del doc["k"][0]
+
+    assert doc.node["k"][0].comment_before == "open\nown"
+
+
 @pytest.mark.parametrize("comment", [None, "other"], ids=["taken-off", "replaced"])
 def test_a_comment_taken_off_a_flow_item_does_not_come_back(
     comment: str | None,

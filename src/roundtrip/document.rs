@@ -2691,6 +2691,7 @@ impl YAMLRocksNode {
             .into_iter()
             .map(|text| HeadComment {
                 below_introducer,
+                set_by_edit: true,
                 ..HeadComment::above(text)
             })
             .collect();
@@ -6212,6 +6213,7 @@ fn insert_items(
         let position = at + offset;
         place_in_file(&mut node, file_id);
         container.note_entry_inserted(position);
+        let is_flow = container.style == NodeStyle::Flow;
         let YamlNodeKind::Sequence(items) = &mut container.kind else {
             return Err(stale());
         };
@@ -6222,6 +6224,11 @@ fn insert_items(
             if let Some(first) = items.first_mut() {
                 let blank_lines = change_place_comments(first, Comments::take_blank_before);
                 node.set_blank_before(blank_lines);
+                // And the comments that open a flow sequence, which are
+                // above its first item.
+                if is_flow {
+                    node.take_over_opening_comments(first);
+                }
             }
         }
         items.insert(position, added_item(node));
@@ -6401,6 +6408,7 @@ fn insert_pair(
     place_in_file(&mut new_val, file_id);
 
     container.note_entry_inserted(position);
+    let is_flow = container.style == NodeStyle::Flow;
     let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
         return Err(stale());
     };
@@ -6409,6 +6417,11 @@ fn insert_pair(
     if position == 0 {
         if let Some((first, _)) = pairs.first_mut() {
             new_key.set_blank_before(first.take_blank_before());
+            // And the comments that open a flow mapping, which are above
+            // its first key.
+            if is_flow {
+                new_key.take_over_opening_comments(first);
+            }
         }
     }
     pairs.insert(position, (new_key, new_val));

@@ -2404,6 +2404,38 @@ def test_a_copy_that_replaces_a_flow_item_leaves_the_opening_comment() -> None:
     assert [node.comment_before for node in document.node["k"]] == ["open"]
 
 
+def _anchor_the_list(doc: Any) -> None:
+    """Set an anchor on `k`, then put a new first item without comment and drop it."""
+    doc.node["k"].anchor = "a"
+    doc["k"].insert(0, 9)
+    doc.node["k"][0].comment_before = None
+    doc["k"].pop(0)
+
+
+def _anchor_the_first_item(doc: Any) -> None:
+    """As `_anchor_the_list`, with the anchor on the item that is first again."""
+    doc["k"].insert(0, 9)
+    doc.node["k"][1].anchor = "a"
+    doc.node["k"][0].comment_before = None
+    doc["k"].pop(0)
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(_anchor_the_list, b"k: &a [\n  1,\n  2\n  ]\n", id="list"),
+        pytest.param(_anchor_the_first_item, b"k: [\n  &a 1,\n  2\n  ]\n", id="item"),
+    ],
+)
+def test_a_cleared_opening_comment_stays_gone_next_to_a_new_anchor(
+    edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """An anchor edit on record does not bring back a comment an edit took off."""
+    in_place, rebuilt = _edit_both_ways(b"k: [ # open\n  1,\n  2\n  ]\n", edit)
+
+    assert in_place == rebuilt == expected
+
+
 def _set_first_comment(comment: str | None) -> Callable[[Any], None]:
     """An edit that sets the comment above the first item of `k`."""
     return lambda doc: setattr(doc.node["k"][0], "comment_before", comment)

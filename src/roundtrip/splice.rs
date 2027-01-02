@@ -695,19 +695,22 @@ impl Splicer<'_> {
         // the same. An edit that changed them since is for a rebuild.
         //
         // The first entry loaded with the list can have them back from one an
-        // edit put in front of it and took out again. It is checked as well,
-        // unless an edit of its own comments is on record, which is written
-        // with it.
+        // edit put in front of it and took out again. It is checked as well.
+        // With an edit of its own comments on record, that edit is written
+        // with it, over the comments the record says the source holds. Those
+        // are checked then: a record made while a new entry in front of it
+        // had the opening comments does not have them.
         let first = entries.iter().position(|entry| !entry.removed);
-        let is_checked = |first: &usize| {
-            let retouched = matches!(
-                entries[*first].node.source_place(),
-                Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. })
-            );
-            loaded_index[*first] != Some(0) || !retouched
-        };
-        if let Some(first) = first.filter(is_checked) {
-            self.opens_as_the_source_does(entries[first], loaded_index[first], &items, &inner)?;
+        if let Some(first) = first {
+            let entry = entries[first];
+            let held = match entry.node.source_place() {
+                Some(
+                    SourcePlace::Retouched { comments, .. }
+                    | SourcePlace::Rewritten { comments, .. },
+                ) if loaded_index[first] == Some(0) => &comments.head[..],
+                _ => emit::written_comments(entry.node).head,
+            };
+            self.opens_as_the_source_does(held, loaded_index[first], &items, &inner)?;
         }
 
         let column = node.span.column as usize;
@@ -1013,14 +1016,14 @@ impl Splicer<'_> {
         (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
     }
 
-    /// Whether the comment lines above `entry`, the first entry of a flow
+    /// Whether `held`, the comment lines above the first entry of a flow
     /// sequence now, are the ones the source has for it: those between the
     /// opening bracket and the first of `items`, which open the list, and
     /// for an entry loaded with the list, as the item at `loaded` of `items`,
     /// the lines above that item as well. `inner` is what the brackets hold.
     fn opens_as_the_source_does(
         &self,
-        entry: Entry<'_>,
+        held: &[HeadComment],
         loaded: Option<usize>,
         items: &[FlowItem],
         inner: &Range<usize>,
@@ -1038,7 +1041,6 @@ impl Splicer<'_> {
             None => comments_in(""),
         };
 
-        let held = emit::written_comments(entry.node).head;
         let same = opening
             .chain(own)
             .map(|comment| (comment.text, comment.unspaced))

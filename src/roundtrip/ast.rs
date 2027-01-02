@@ -1915,11 +1915,20 @@ impl YamlNode {
             // lost none.
             if first_entry_went {
                 self.modified = true;
-                if let (None, Some(text)) = (self.source_place(), unedited) {
-                    self.set_source_place(Some(Box::new(SourcePlace::WithoutEntries {
-                        text,
-                        removed: RemovedEntries::default(),
-                    })));
+                match (self.source_place(), unedited) {
+                    (None, Some(text)) => {
+                        self.set_source_place(Some(Box::new(SourcePlace::WithoutEntries {
+                            text,
+                            removed: RemovedEntries::default(),
+                        })));
+                    }
+                    // Written with another comment or anchor of its own, its
+                    // entries are copied from the source as they are, opening
+                    // comments included: only a rebuild writes what is left.
+                    (Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }), _) => {
+                        self.set_source_place(None);
+                    }
+                    _ => {}
                 }
             }
             return;

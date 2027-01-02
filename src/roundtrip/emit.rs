@@ -5336,7 +5336,7 @@ fn starts_like_directive_or_marker(text: &str, before_colon: bool) -> bool {
 /// The first item of `item` when that is a nested sequence written in the
 /// compact form (`- - 1`), with its first dash on the line of `item`'s own.
 /// The conditions are those `emit_sequence_item_body_inner` writes it under.
-fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
+pub(crate) fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
     let YamlNodeKind::Sequence(items) = &item.kind else {
         return None;
     };

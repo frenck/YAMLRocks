@@ -2855,3 +2855,367 @@ def test_a_comment_taken_off_a_flow_item_does_not_come_back(
     in_place, rebuilt = _edit_both_ways(source, edit)
 
     assert in_place == rebuilt == b"k: [\n    # c3\n    2\n  ]\nz: 1\n"
+
+
+# A comment above the first entry of a block collection, and every cursor that
+# stands on that line. `note` is the one comment in each source.
+FIRST_ENTRIES = {
+    "item-below-key": (b"k:\n  # note\n  - 1\n  - 2\n", ("k", 0)),
+    "item-at-root": (b"# note\n- 1\n- 2\n", (0,)),
+    "item-below-key-comment": (b"k: # in\n  # note\n  - 1\n", ("k", 0)),
+    "item-below-dash-comment": (b"- # dash\n  # note\n  - 1\n", (0, 0)),
+    "item-of-an-item": (b"- x\n# note\n- - 1\n  - 2\n", (1, 0)),
+    "item-of-a-first-item": (b"k:\n  # note\n  - - 1\n", ("k", 0, 0)),
+    "key-of-a-first-item": (b"k:\n  # note\n  - a: 1\n    b: 2\n", ("k", 0, "a")),
+    "mapping-as-first-item": (b"k:\n  # note\n  - a: 1\n    b: 2\n", ("k", 0)),
+}
+
+
+def _cursor(doc: Any, path: tuple[Any, ...]) -> Any:
+    """The node cursor at `path`."""
+    node = doc.node
+    for step in path:
+        node = node[step]
+    return node
+
+
+def _tree_node(doc: Any, path: tuple[Any, ...]) -> Any:
+    """The node of the `to_tree()` snapshot at `path`."""
+    node = doc.to_tree()
+    for step in path:
+        if node.kind == "sequence":
+            node = node.value[step]
+        else:
+            node = next(value for key, value in node.value if key.value == step)
+    return node
+
+
+@pytest.mark.parametrize("name", sorted(FIRST_ENTRIES))
+def test_the_first_entry_of_a_block_collection_reads_the_comment_above_it(
+    name: str,
+) -> None:
+    """The comment above the first entry reads from it, by cursor and in the tree."""
+    source, path = FIRST_ENTRIES[name]
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert _cursor(doc, path).comment_before == "note"
+    assert _tree_node(doc, path).comment_before == "note"
+
+
+@pytest.mark.parametrize("name", sorted(FIRST_ENTRIES))
+@pytest.mark.parametrize(
+    ("comment", "written"),
+    [("new", b"# new\n"), ("one\ntwo", b"# one\n{indent}# two\n"), (None, b"")],
+    ids=["replaced", "two-lines", "taken-off"],
+)
+def test_a_comment_set_on_a_first_entry_replaces_the_one_above_it(
+    name: str, comment: str | None, written: bytes
+) -> None:
+    """Setting `comment_before` on a first entry replaces the comment above it."""
+    source, path = FIRST_ENTRIES[name]
+    indent = re.search(rb"( *)# note\n", source)[1]
+    expected = source.replace(
+        indent + b"# note\n",
+        (indent + written.replace(b"{indent}", indent)) if written else b"",
+    )
+
+    in_place, rebuilt = _edit_both_ways(
+        source, lambda doc: setattr(_cursor(doc, path), "comment_before", comment)
+    )
+
+    assert in_place == rebuilt == expected
+    assert _cursor(yamlrocks.loads(in_place, option=RT), path).comment_before == comment
+
+
+def test_a_comment_set_on_a_first_item_without_one_reads_back() -> None:
+    """A comment set above the first item of a list reads back after a reload."""
+    doc = yamlrocks.loads(b"k:\n  - 1\n  - 2\n", option=RT)
+
+    doc.node["k"][0].comment_before = "new"
+
+    assert doc.node["k"][0].comment_before == "new"
+    assert reemit.emit_both_ways(doc) == b"k:\n  # new\n  - 1\n  - 2\n"
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert reloaded.node["k"][0].comment_before == "new"
+
+
+@pytest.mark.parametrize(
+    ("source", "first", "path"),
+    [
+        (b"k:\n  # one\n  - 1\n  # two\n  - 2\n", 0, ("k", 0)),
+        (b"k:\n  # one\n  a: 1\n  # two\n  b: 2\n", "a", ("k", "b")),
+        (b"# one\n- 1\n# two\n- 2\n", 0, (0,)),
+        (b"# one\n- 1\n# two\n- 2\n", 0, ()),
+        (b"# one\na: 1\n# two\nb: 2\n", "a", ()),
+    ],
+    ids=["item", "key", "root-item", "root-of-list", "root-of-mapping"],
+)
+def test_the_entry_that_becomes_first_reads_every_comment_above_it(
+    source: bytes, first: Any, path: tuple[Any, ...]
+) -> None:
+    """After the first entry is deleted, the next reads the lines now above it."""
+    doc = yamlrocks.loads(source, option=RT)
+    parent = doc["k"] if source.startswith(b"k:") else doc
+
+    del parent[first]
+
+    assert _cursor(doc, path).comment_before == "one\ntwo"
+    assert _tree_node(doc, path).comment_before == "one\ntwo"
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        reloaded = yamlrocks.loads(output, option=RT)
+        assert _cursor(reloaded, path).comment_before == "one\ntwo"
+
+    _cursor(doc, path).comment_before = "new"
+
+    assert b"one" not in doc.to_yaml() and b"two" not in doc.to_yaml()
+    assert doc.to_yaml() == reemit.emit_from_tree(doc)
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert _cursor(reloaded, path).comment_before == "new"
+
+
+def test_the_comment_of_a_value_divides_the_lines_once_it_is_a_collection() -> None:
+    """A comment kept behind a dash divides the lines above it from the ones below."""
+    doc = yamlrocks.loads(b"- 1\n# top\n- 2 # kept\n", option=RT)
+
+    doc[1] = {"y": 2}
+
+    assert reemit.emit_both_ways(doc) == b"- 1\n# top\n- # kept\n  y: 2\n"
+    assert doc.node[1].comment_before == "top"
+    assert doc.node[1]["y"].comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        (b"- a\n- !If\n  - x\n", (1, 0), b"- a\n- !If\n  # new\n  - x\n"),
+        (b"k:\n  - &a\n    - x\n", ("k", 0, 0), b"k:\n  - &a\n    # new\n    - x\n"),
+        (b"-\n  - 1\n", (0, 0), b"-\n  # new\n  - 1\n"),
+        (b"- - 1\n", (0, 0), b"# new\n- - 1\n"),
+        (b"- !If\n  - a: 1\n", (0, 0, "a"), b"- !If\n  # new\n  - a: 1\n"),
+        (
+            b"k:\n  - - !t\n      - - a: 1\n",
+            ("k", 0, 0, 0, 0, "a"),
+            b"k:\n  - - !t\n      # new\n      - - a: 1\n",
+        ),
+        (b"- - a: 1\n", (0, 0, "a"), b"# new\n- - a: 1\n"),
+    ],
+    ids=[
+        "below-tag",
+        "below-anchor",
+        "below-bare-dash",
+        "on-the-dash",
+        "first-key-below-tag",
+        "deeper-first-key-below-tag",
+        "first-key-on-the-dash",
+    ],
+)
+def test_a_first_comment_lands_right_above_the_first_item(
+    source: bytes, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """A first comment for a first item goes on the line above it, and reads back."""
+    in_place, rebuilt = _edit_both_ways(
+        source, lambda doc: setattr(_cursor(doc, path), "comment_before", "new")
+    )
+
+    assert in_place == rebuilt == expected
+    assert _cursor(yamlrocks.loads(in_place, option=RT), path).comment_before == "new"
+
+
+def test_first_entries_of_a_stream_document_read_the_comment_above_them() -> None:
+    """In a later document of a stream the first entries read and set it too."""
+    stream = b"# a\n- 1\n---\n# b\n- - 2\n  - 3\n"
+    documents = yamlrocks.loads_all(stream, option=RT)
+
+    assert documents[1].node[0][0].comment_before == "b"
+
+    documents[1].node[0][0].comment_before = "new"
+
+    assert documents[0].to_yaml() == b"# a\n- 1\n"
+    assert documents[1].to_yaml() == b"---\n# new\n- - 2\n  - 3\n"
+
+
+def test_the_nodes_on_one_line_share_the_comment_in_a_snapshot() -> None:
+    """A snapshot holds one string for a comment every node on a line reads."""
+    depth = 500
+    source = b"# " + b"x" * 1000 + b"\n" + b"- " * depth + b"1\n"
+    node = yamlrocks.loads(source, option=RT).to_tree().value[0]
+
+    # A copy for each would take the size of the comment times the depth.
+    comment = node.comment_before
+    assert comment == "x" * 1000
+    for _ in range(depth - 1):
+        node = node.value[0]
+        assert node.comment_before is comment
+
+
+def test_an_included_root_keeps_the_comments_of_its_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The root of a document that is an include does not read the file's comments."""
+    (tmp_path / "child.yaml").write_bytes(b"a: 1\n# child\nb: 2\n")
+    doc = yamlrocks.loads(
+        b"!include child.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    del doc["a"]
+
+    assert doc.node["b"].comment_before == "child"
+    assert doc.node.comment_before is None
+    assert doc.to_tree().comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("source", "first", "path", "expected"),
+    [
+        (b"a: 1\n# c\n\nb: 2\n", "a", ("b",), b"# new\n\nb: 2\n"),
+        (b"- 1\n# c\n\n- 2\n", 0, (0,), b"# new\n\n- 2\n"),
+    ],
+    ids=["key", "item"],
+)
+def test_a_comment_set_on_an_entry_that_became_first_keeps_the_blank_line(
+    source: bytes, first: Any, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """The blank line below a replaced comment stays below the new one."""
+
+    def edit(doc: Any) -> None:
+        del doc[first]
+        _cursor(doc, path).comment_before = "new"
+
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == expected
+
+
+def test_a_comment_below_the_dash_of_a_nested_first_item_stays_there() -> None:
+    """A new text for the comment below an inner bare dash lands in its place."""
+    source = b"- -\n    # note\n    7\n"
+    in_place, rebuilt = _edit_both_ways(
+        source, lambda doc: setattr(doc.node[0][0], "comment_before", "new")
+    )
+
+    assert in_place == rebuilt == b"- -\n    # new\n    7\n"
+
+
+@pytest.mark.parametrize("property_name", ["anchor", "tag"])
+def test_a_list_moved_below_its_dash_keeps_its_comment_to_itself(
+    property_name: str,
+) -> None:
+    """Below the dash of a list with an anchor or tag, a comment is not the root's."""
+    doc = yamlrocks.loads(b"- - 1\n  # note\n  - 2\n", option=RT)
+
+    setattr(doc.node[0], property_name, "a" if property_name == "anchor" else "!a")
+    del doc[0][0]
+
+    output = reemit.emit_both_ways(doc)
+    assert b"\n  # note\n  - 2\n" in output
+    assert doc.node.comment_before is None
+    assert doc.to_tree().comment_before is None
+    assert doc.node[0][0].comment_before == "note"
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node.comment_before is None
+    assert reloaded.node[0][0].comment_before == "note"
+
+
+def test_the_nodes_around_an_entry_that_became_first_share_its_comment() -> None:
+    """A snapshot holds one string for the comment of a nested item that became first."""
+    depth = 200
+    inner = b"  " * (depth - 1)
+    source = (
+        b"- " * depth + b"1\n" + inner + b"# " + b"x" * 1000 + b"\n" + inner + b"- 2\n"
+    )
+    doc = yamlrocks.loads(source, option=RT)
+    innermost = doc
+    for _ in range(depth - 1):
+        innermost = innermost[0]
+
+    del innermost[0]
+
+    node = doc.to_tree().value[0]
+    comment = node.comment_before
+    assert comment == "x" * 1000
+    # Every list on the line shares it; the item that holds it has its own.
+    for _ in range(depth - 2):
+        node = node.value[0]
+        assert node.comment_before is comment
+    assert node.value[0].comment_before == comment
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "written"),
+    [
+        (
+            b"- 0\n# top\n-\n  - 1\n",
+            lambda doc: setattr(doc.node[1], "comment", "kept"),
+            b"- 0\n# top\n- # kept\n  - 1\n",
+        ),
+        (
+            b"s:\n  - 1\nk:\n  - 0\n  # top\n  - 2 # kept\n",
+            lambda doc: doc["k"].__setitem__(1, doc.node["s"]),
+            b"s:\n  - 1\nk:\n  - 0\n  # top\n  - # kept\n    - 1\n",
+        ),
+    ],
+    ids=["comment-set", "copy-assigned"],
+)
+def test_a_comment_an_edit_put_on_a_dash_divides_the_lines(
+    source: bytes, edit: Callable[[Any], Any], written: bytes
+) -> None:
+    """Below a dash that got its comment from an edit, the first item reads nothing."""
+    doc = yamlrocks.loads(source, option=RT)
+    path = (1, 0) if source.startswith(b"-") else ("k", 1, 0)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc) == written
+    assert _cursor(doc, path).comment_before is None
+    assert _tree_node(doc, path).comment_before is None
+    assert _cursor(doc, path[:-1]).comment_before == "top"
+
+
+def test_a_dash_without_its_comment_divides_nothing() -> None:
+    """Once the comment on a dash is taken off, the item reads the lines below it."""
+    doc = yamlrocks.loads(b"- # dash\n  # note\n  a: 1\n", option=RT)
+
+    doc.node[0].comment = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"-\n  # note\n  a: 1\n"
+    assert doc.node[0].comment_before == "note"
+    assert yamlrocks.loads(output, option=RT).node[0].comment_before == "note"
+
+
+def test_a_list_put_in_a_flow_collection_leaves_the_comment_to_its_place() -> None:
+    """The first item of a list assigned inside brackets does not read the place's comment."""
+    doc = yamlrocks.loads(b"k: [\n  # top\n  1\n  ]\n", option=RT)
+
+    doc["k"][0] = [2]
+
+    assert doc.node["k"][0].comment_before == "top"
+    assert doc.node["k"][0][0].comment_before is None
+    assert _tree_node(doc, ("k", 0, 0)).comment_before is None
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert reloaded.node["k"][0].comment_before == "top"
+    assert reloaded.node["k"][0][0].comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "expected"),
+    [
+        ("anchor", "a", b"- &a\n  # new\n  - 1\n"),
+        ("tag", "!t", b"- !t\n  # new\n  - 1\n"),
+    ],
+)
+def test_a_first_comment_follows_a_list_an_edit_moved_below_its_dash(
+    attribute: str, value: str, expected: bytes
+) -> None:
+    """An anchor or tag set on a list moves it below its dash, and the comment with it."""
+
+    def edit(doc: Any) -> None:
+        setattr(doc.node[0], attribute, value)
+        doc.node[0][0].comment_before = "new"
+
+    in_place, rebuilt = _edit_both_ways(b"- - 1\n", edit)
+
+    assert in_place == rebuilt == expected
+    assert yamlrocks.loads(in_place, option=RT).node[0][0].comment_before == "new"

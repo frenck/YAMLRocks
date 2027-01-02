@@ -6,6 +6,7 @@ import textwrap
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -547,6 +548,93 @@ def test_a_node_wrapped_in_plain_data_keeps_the_comments_of_its_key():
     assert text.startswith("# above\na: # behind\n")
     for comment in ("above", "behind", "in", "k", "end"):
         assert text.count(f"# {comment}\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            "k:\n  # note\n  - 1\n  - 2\n",
+            lambda doc: doc.__setitem__("k", [doc.node["k"]]),
+            "k:\n-\n  # note\n  - 1\n  - 2\n",
+            id="list-in-a-list",
+        ),
+        pytest.param(
+            "k:\n  # note\n  a: 1\n",
+            lambda doc: doc.__setitem__("k", {"w": doc.node["k"]}),
+            "k:\n  w:\n    # note\n    a: 1\n",
+            id="mapping-under-a-key",
+        ),
+        pytest.param(
+            "- 0\n- # dash\n  # note\n  a: 1\n",
+            lambda doc: doc.__setitem__(1, [doc.node[1]]),
+            "- 0\n- # dash\n  -\n    # note\n    a: 1\n",
+            id="item-below-a-commented-dash",
+        ),
+    ],
+)
+def test_the_comment_above_the_first_entry_goes_along_with_a_wrapped_value(
+    source, edit, expected
+):
+    """A value put inside what replaces it takes the comment above its first entry along."""
+    doc = load(source)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc).decode() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "data"),
+    [
+        pytest.param(
+            "k:\n  # note\n  - 1\n  - 2\n",
+            lambda doc: doc.__setitem__("k", [0, doc.node["k"][0]]),
+            {"k": [0, 1]},
+            id="first-item",
+        ),
+        pytest.param(
+            "k:\n  # note\n  a: 1\n  b: 2\n",
+            lambda doc: doc.__setitem__("k", {"w": doc.node["k"]["a"]}),
+            {"k": {"w": 1}},
+            id="first-value",
+        ),
+        pytest.param(
+            "- 0\n# note\n- a: 1\n  b: 2\n",
+            lambda doc: doc.__setitem__(1, [doc.node[1]["a"]]),
+            [0, [1]],
+            id="first-value-of-an-item",
+        ),
+        pytest.param(
+            "k: [\n    # note\n    a: 1, # behind\n    2,\n  ]\n",
+            lambda doc: doc["k"].__setitem__(0, [doc.node["k"][0]["a"]]),
+            {"k": [[1], 2]},
+            id="value-of-a-pair-without-braces",
+        ),
+    ],
+)
+def test_the_comment_of_a_replaced_value_stays_once_with_a_copy_of_its_first_entry(
+    source, edit, data
+):
+    """The place keeps the comment above its old first entry, and a copy of that entry brings no second one."""
+    doc = load(source)
+
+    edit(doc)
+
+    assert doc.to_dict() == data
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        assert output.count(b"# note") == 1
+        assert yamlrocks.loads(output) == data
+
+
+def test_the_first_entry_of_a_flow_collection_leaves_the_comment_above_it_behind():
+    """The comment above a collection in brackets is not one of its first entry."""
+    doc = load("# note\n- [1, 2]\n")
+
+    doc.append(doc.node[0][0])
+
+    assert doc.node[0][0].comment_before is None
+    assert reemit.emit_both_ways(doc) == b"# note\n- [1, 2]\n- 1\n"
 
 
 # Where the copy goes.

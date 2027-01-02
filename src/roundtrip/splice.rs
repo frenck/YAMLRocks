@@ -2955,9 +2955,10 @@ impl Splicer<'_> {
 
     /// Whether `node` brings what only a copy of a parsed node has: a text over
     /// several lines, or comment lines of its own above its start or below its
-    /// end, further than those the source has around the old value.
+    /// end, further than those the source has around the old value. Or it
+    /// leaves out comment lines the source has above the old value.
     fn needs_all_lines(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
-        if self.brings_lines_above(node, old, place) {
+        if self.differs_in_lines_above(node, old, place) {
             return true;
         }
         if !node.is_filled_block_collection() {
@@ -2993,21 +2994,21 @@ impl Splicer<'_> {
         below_foot_comments(node).any(|own| *first == own.text.trim())
     }
 
-    /// Whether `node` has more comment lines between its key or dash and its
-    /// start than the source has in front of the old value.
-    fn brings_lines_above(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
+    /// Whether `node` has other comment lines between its key or dash and its
+    /// start than the source has in front of the old value: more, which only
+    /// a copy of a parsed node brings, or fewer, where the value that is
+    /// replaced went into the new one with the lines above its first entry
+    /// (`doc["k"] = [doc.node["k"]]`). Left where they are, those would be
+    /// there twice.
+    fn differs_in_lines_above(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
         let own = match place {
             Place::Item { .. } => node.comments().head_below_introducer().count(),
             _ => node.comments().head_below_key().count(),
         };
-        if own == 0 {
-            return false;
-        }
-
         let Some((start, _)) = self.entry_text_start(old, place) else {
             return false;
         };
-        own > comment_lines_below_first(&self.source[start..old.range.start])
+        own != comment_lines_below_first(&self.source[start..old.range.start])
     }
 
     /// Write `node` as a whole entry over all lines of the old value, with the

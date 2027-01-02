@@ -3351,3 +3351,17 @@ def test_a_comment_behind_the_root_of_a_directory_member_is_refused(
 
     assert doc.node["k"][member].comment is None
     assert list(reemit.emit_includes_from_tree(doc).values()) == [b"x: 1\n"]
+
+
+@pytest.mark.parametrize("document", [0, 1])
+def test_a_comment_behind_the_root_of_a_stream_document_is_refused(
+    document: int,
+) -> None:
+    """Each document of a stream loaded as one has a root without a line as well."""
+    source = b"a: 1\n---\nb: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    with pytest.raises(ValueError, match="no line of its own"):
+        doc[document].node.comment = "note"
+
+    assert doc.to_yaml() == source

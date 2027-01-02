@@ -2640,18 +2640,16 @@ impl YAMLRocksNode {
 
         let HeadPlan {
             holder,
-            first_entry,
-            own_of_entries,
             on_first_item,
+            own_of_entries,
+            blank_below_entries,
             own,
             lands_below_dash,
         } = HeadPlan::of(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let holder = &self.path[..holder];
 
-        let (node, scope) = if on_first_item {
-            first_entry_head_mut(&mut doc.nodes, holder)
-        } else {
-            resolve_head_mut(&mut doc.nodes, holder)
+        let (node, scope) = match on_first_item {
+            Some(item) => first_entry_head_mut(&mut doc.nodes, &self.path[..item]),
+            None => resolve_head_mut(&mut doc.nodes, &self.path[..holder]),
         }
         .ok_or_else(stale_node)?;
         let current = if own {
@@ -2703,6 +2701,8 @@ impl YAMLRocksNode {
         }
         .map(HeadComment::blank_run_after)
         .unwrap_or_default();
+        // The last line replaced may be one of a first entry further down.
+        let blank_below = blank_below_entries.unwrap_or(blank_below);
         let mut written: Vec<HeadComment> = lines
             .into_iter()
             .map(|text| HeadComment {
@@ -2742,7 +2742,7 @@ impl YAMLRocksNode {
 
         // The new lines replaced these as well.
         let mut directive_edited = false;
-        for length in first_entry..=self.path.len() {
+        for length in holder..=self.path.len() {
             if let Some((entry, entry_scope)) =
                 first_entry_head_mut(&mut doc.nodes, &self.path[..length])
             {
@@ -3592,11 +3592,20 @@ pub(crate) fn head_comment_lines(comments: CommentsView<'_>, scope: HeadScope) -
     }
 }
 
+/// The comments of `comments` above a node that a cursor with `scope` reads.
+fn head_comments(comments: CommentsView<'_>, scope: HeadScope) -> Vec<&HeadComment> {
+    match scope {
+        HeadScope::All => comments.head.iter().collect(),
+        HeadScope::AboveDash => comments.head_above_introducer().collect(),
+        HeadScope::BelowDash => comments.head_below_introducer().collect(),
+    }
+}
+
 /// The text of each of `comments`, without the `#`.
 fn comment_texts<'a>(
-    comments: impl Iterator<Item = &'a HeadComment>,
+    comments: impl IntoIterator<Item = &'a HeadComment>,
 ) -> impl Iterator<Item = &'a str> {
-    comments.map(|comment| &*comment.text)
+    comments.into_iter().map(|comment| &*comment.text)
 }
 
 /// Join stored comment lines (text without `#`) for return to Python.
@@ -3924,13 +3933,13 @@ impl<'a, 'p> Trail<'a, 'p> {
         Some(head_comment_lines(comments, scope))
     }
 
-    /// The lines the first entries along the path hold above themselves,
+    /// The comments the first entries along the path hold above themselves,
     /// from the one the first `count` steps lead to on, and then the ones
     /// below the path that stand above the same line.
-    fn own_lines_from(&self, count: usize) -> Vec<String> {
-        let mut lines: Vec<String> = (count..=self.steps.len())
+    fn own_comments_from(&self, count: usize) -> Vec<&'a HeadComment> {
+        let mut comments: Vec<&HeadComment> = (count..=self.steps.len())
             .filter_map(|count| self.first_entry(count))
-            .flat_map(|(entry, scope)| head_comment_lines(emit::written_comments(entry), scope))
+            .flat_map(|(entry, scope)| head_comments(emit::written_comments(entry), scope))
             .collect();
 
         // The first entry of a document root or a sequence item can read the
@@ -3938,22 +3947,22 @@ impl<'a, 'p> Trail<'a, 'p> {
         // key, which divides the two.
         let node = self.nodes[self.steps.len()];
         let shares = match self.steps.last() {
-            None => true,
+            None => root_shares_its_head(node),
             Some(PathSeg::Index(_)) => shares_its_head(node),
             Some(_) => false,
         };
         if shares {
-            lines.extend(own_lines_below(node));
+            comments.extend(own_comments_below(node));
         }
 
-        lines
+        comments
     }
 
     /// The comment lines the cursor reads above its node, without the `#`.
     fn lines_above(&self) -> Option<Vec<String>> {
         let holder = self.holder();
         let mut lines = self.lines_of_holder(holder)?;
-        lines.extend(self.own_lines_from(holder));
+        lines.extend(comment_texts(self.own_comments_from(holder)).map(str::to_owned));
 
         Some(lines)
     }
@@ -3975,21 +3984,28 @@ impl<'a, 'p> Trail<'a, 'p> {
             && self.first_entry(count).is_some()
     }
 
-    /// Whether every line the holder at the first `count` steps has for the
-    /// cursor stands below the dash of the first item they lead to: the
-    /// sequence around the item holds none, and the item only ones below its
-    /// dash.
-    fn holds_all_lines_below_its_dash(&self, count: usize) -> bool {
-        let Some((entry, _)) = self.first_entry(count) else {
-            return false;
+    /// The first item that holds every line the cursor reads, all of them
+    /// below its dash, as how many steps lead to it. The holder at the first
+    /// `holder` steps has none for the cursor then, and neither has any
+    /// other entry along the path or below it.
+    fn item_with_all_lines_below_its_dash(&self, holder: usize) -> Option<usize> {
+        let mut with_lines = (holder..=self.steps.len()).filter(|&count| {
+            self.first_entry(count)
+                .is_some_and(|(entry, _)| !emit::written_comments(entry).head.is_empty())
+        });
+        let (item, None) = (with_lines.next()?, with_lines.next()) else {
+            return None;
         };
 
-        let own = emit::written_comments(entry);
-        !own.head.is_empty()
-            && own.head_above_introducer().next().is_none()
-            && self
-                .lines_of_holder(count)
-                .is_some_and(|lines| lines.is_empty())
+        let (entry, _) = self.first_entry(item)?;
+        let all_below_its_dash = emit::written_comments(entry)
+            .head_above_introducer()
+            .next()
+            .is_none();
+        let none_elsewhere = self.lines_of_holder(holder)?.is_empty()
+            && self.own_comments_from(self.steps.len() + 1).is_empty();
+
+        (all_below_its_dash && none_elsewhere).then_some(item)
     }
 }
 
@@ -3997,16 +4013,18 @@ impl<'a, 'p> Trail<'a, 'p> {
 /// replaces. Worked out before the first change, as lengths of the path.
 struct HeadPlan {
     /// The start of the path that leads to the node the lines are set on.
+    /// The first entries from there on are cleared of their own lines, which
+    /// the new ones replace as well.
     holder: usize,
-    /// The first start of the path whose first entry is cleared of its own
-    /// lines, which the new ones replace as well.
-    first_entry: usize,
-    /// Those lines.
+    /// The start of the path that leads to the first item the lines are set
+    /// on instead: all of them stand below its dash, as in
+    /// `-\n  # note\n  7`, where they stay.
+    on_first_item: Option<usize>,
+    /// The lines of the first entries that the new ones replace.
     own_of_entries: Vec<String>,
-    /// Whether the lines are set on the first item the holder leads to: all
-    /// of them stand below its dash, as in `-\n  # note\n  7`, where they
-    /// stay.
-    on_first_item: bool,
+    /// The blank lines below the last of those lines, which stay below the
+    /// new ones.
+    blank_below_entries: Option<BlankRun>,
     /// Whether the node holds its own lines (see [`Trail::head_is_own`]).
     own: bool,
     /// Whether a first comment goes below the dash of the sequence around
@@ -4030,15 +4048,19 @@ impl HeadPlan {
         } else {
             trail.holder()
         };
-        let on_first_item = trail.holds_all_lines_below_its_dash(holder);
-        let first_entry = holder + usize::from(on_first_item);
+        let on_first_item = trail.item_with_all_lines_below_its_dash(holder);
+        // Lines that stay on their item are replaced there, not cleared.
+        let own_of_entries = match on_first_item {
+            Some(_) => Vec::new(),
+            None => trail.own_comments_from(holder),
+        };
 
         Some(Self {
             holder: trail.length_of(holder),
-            first_entry: trail.length_of(first_entry),
-            own_of_entries: trail.own_lines_from(first_entry),
-            on_first_item,
-            own: on_first_item || trail.head_is_own(holder),
+            on_first_item: on_first_item.map(|item| trail.length_of(item)),
+            blank_below_entries: own_of_entries.last().map(|last| last.blank_run_after()),
+            own_of_entries: comment_texts(own_of_entries).map(str::to_owned).collect(),
+            own: on_first_item.is_some() || trail.head_is_own(holder),
             lands_below_dash,
         })
     }
@@ -4049,6 +4071,13 @@ impl HeadPlan {
 /// a file it was included from.
 pub(crate) fn shares_its_head(item: &YamlNode) -> bool {
     !item.inline_before_value && item.source().is_none()
+}
+
+/// Whether the first entry of `root`, the root of a document, reads the lines
+/// above the root. A root that an include directive resolved to has the
+/// directive's lines above it, and its first entry the included file's.
+pub(crate) fn root_shares_its_head(root: &YamlNode) -> bool {
+    root.source().is_none()
 }
 
 /// The node at `path`, if its first entry can read the lines above it as the
@@ -4065,7 +4094,12 @@ fn head_sharing_node_mut<'a>(
         _ => return None,
     };
     let node = descend_mut(root, inner)?;
-    (!is_item || shares_its_head(node)).then_some(node)
+    let shares = if is_item {
+        shares_its_head(node)
+    } else {
+        root_shares_its_head(node)
+    };
+    shares.then_some(node)
 }
 
 /// The lines the first entries below `node` hold above themselves, where
@@ -4073,45 +4107,46 @@ fn head_sharing_node_mut<'a>(
 /// entry of each collection in turn. Shared by the path-based cursor and the
 /// tree snapshot.
 pub(crate) fn own_lines_below(node: &YamlNode) -> Vec<String> {
-    let mut lines = Vec::new();
+    comment_texts(own_comments_below(node))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The comments [`own_lines_below`] reads.
+fn own_comments_below(node: &YamlNode) -> Vec<&HeadComment> {
+    let mut comments = Vec::new();
     let mut collection = node;
     while let Some((entry, scope)) = own_head_of_first_entry(collection, 0) {
         // A key is as far down as the line goes.
         if matches!(collection.kind, YamlNodeKind::Mapping(_)) {
-            lines.extend(head_comment_lines(emit::written_comments(entry), scope));
+            comments.extend(head_comments(emit::written_comments(entry), scope));
             break;
         }
 
         // What stands below the dash of an item is below the line of
         // everything around it.
-        lines.extend(head_comment_lines(
-            emit::written_comments(entry),
-            HeadScope::AboveDash,
-        ));
+        comments.extend(emit::written_comments(entry).head_above_introducer());
         if !passes_lines_above_its_dash(entry) {
             break;
         }
         collection = entry;
     }
 
-    lines
+    comments
 }
 
 /// Whether the lines the first entry of `item`, a sequence item, holds above
 /// itself are written above the dash of the item, where everything around
-/// the item reads them too. Only a sequence on the line of its dash (`- - 1`)
-/// is written that way: anything else has them below the dash, where they
-/// are the item's alone.
+/// the item reads them too. Only a sequence the emitter writes on the line
+/// of its dash (`- - 1`) has them there: anything else has them below the
+/// dash, where they are the item's alone.
 pub(crate) fn passes_lines_above_its_dash(item: &YamlNode) -> bool {
-    let on_its_dash = item.compact
-        && item.style == NodeStyle::Block
-        && matches!(item.kind, YamlNodeKind::Sequence(_));
     let nothing_below_dash = emit::written_comments(item)
         .head_below_introducer()
         .next()
         .is_none();
 
-    on_its_dash && nothing_below_dash && shares_its_head(item)
+    emit::compact_first_item(item).is_some() && nothing_below_dash && shares_its_head(item)
 }
 
 /// Remove the lines [`own_lines_below`] reads. Reports whether a directive's

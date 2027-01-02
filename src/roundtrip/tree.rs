@@ -10,7 +10,7 @@ use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
     head_comment_lines, head_scope_of_first_key, head_scope_of_item, join_comment_lines,
     join_foot_comments, node_style_name, own_head_of_first_entry, own_lines_below,
-    passes_lines_above_its_dash, shares_its_head, HeadScope,
+    passes_lines_above_its_dash, root_shares_its_head, shares_its_head, HeadScope,
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
@@ -140,7 +140,8 @@ pub fn snapshot(
     walk.node(
         root,
         walk.text_of(&head_comment_lines(written_comments(root), HeadScope::All)),
-        &own_lines_below(root),
+        &lines_below_root(root),
+        None,
         Place::Root,
     )
 }
@@ -167,10 +168,20 @@ impl Place {
     /// above the node as the node itself does.
     fn shares_head(self, node: &YamlNode) -> bool {
         match self {
-            Self::Root => true,
+            Self::Root => root_shares_its_head(node),
             Self::Item { .. } => shares_its_head(node),
             Self::Value | Self::Key => false,
         }
+    }
+}
+
+/// The lines the first entries below `root`, the root of a document, hold
+/// above themselves on the line of the root.
+fn lines_below_root(root: &YamlNode) -> Vec<String> {
+    if root_shares_its_head(root) {
+        own_lines_below(root)
+    } else {
+        Vec::new()
     }
 }
 
@@ -258,18 +269,25 @@ impl Walk<'_, '_> {
     /// Snapshot `node`, whose `comment_before` the caller has already
     /// resolved from its position: the text `above` it, and the lines its
     /// first entries hold `below` it on the same line (see
-    /// [`own_lines_below`]). `place` decides where the first entry of the
-    /// node finds its comments, and whether the node is a mapping key, the
-    /// one place an alias can stand for a merge key.
+    /// [`own_lines_below`]). `whole` is the text of both when the caller has
+    /// it: the node around a first item that adds no lines of its own reads
+    /// the same ones, and shares the string. `place` decides where the first
+    /// entry of the node finds its comments, and whether the node is a
+    /// mapping key, the one place an alias can stand for a merge key.
     fn node(
         &self,
         node: &YamlNode,
         above: Option<Py<PyString>>,
         below: &[String],
+        whole: Option<Py<PyString>>,
         place: Place,
     ) -> PyResult<Py<YAMLRocksTreeNode>> {
         crate::stack::guard(|| {
             let py = self.py;
+            let comment_before = match whole {
+                Some(whole) => Some(whole),
+                None => self.with_lines(above.as_ref(), below)?,
+            };
             let (kind, value) = match &node.kind {
                 YamlNodeKind::Sequence(items) => {
                     let children = items
@@ -287,7 +305,7 @@ impl Walk<'_, '_> {
                                 let place = Place::Item {
                                     first_of_block: false,
                                 };
-                                return self.node(item, above_item, &below_item, place);
+                                return self.node(item, above_item, &below_item, None, place);
                             };
 
                             let above_item =
@@ -303,9 +321,18 @@ impl Walk<'_, '_> {
                                     HeadScope::AboveDash,
                                 );
                                 let below_item = below.get(own_lines.len()..).unwrap_or_default();
-                                self.node(item, above_item, below_item, place_of_item)
+                                // Nothing of its own: the item reads what
+                                // this node reads.
+                                let whole = match &comment_before {
+                                    Some(whole) if own_lines.is_empty() && place.is_item() => {
+                                        Some(whole.clone_ref(py))
+                                    }
+                                    _ => None,
+                                };
+                                self.node(item, above_item, below_item, whole, place_of_item)
                             } else {
-                                self.node(item, above_item, &lines_below_item(item), place_of_item)
+                                let below_item = lines_below_item(item);
+                                self.node(item, above_item, &below_item, None, place_of_item)
                             }
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -332,8 +359,8 @@ impl Walk<'_, '_> {
                             let above_key =
                                 self.text_of(&head_comment_lines(key.comments(), HeadScope::All));
                             Ok((
-                                self.node(key, above_key, &[], Place::Key)?,
-                                self.node(value, above_entry, &[], Place::Value)?,
+                                self.node(key, above_key, &[], None, Place::Key)?,
+                                self.node(value, above_entry, &[], None, Place::Value)?,
                             ))
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -360,7 +387,7 @@ impl Walk<'_, '_> {
                     tag: node.written_tag().map(str::to_owned),
                     anchor: node.anchor().map(str::to_owned),
                     comment: written_comments(node).inline.map(str::to_owned),
-                    comment_before: self.with_lines(above.as_ref(), below)?,
+                    comment_before,
                     comment_after: join_foot_comments(written_comments(node).foot),
                     is_merge_key: if place == Place::Key {
                         is_ast_merge_key(node, &self.anchors)

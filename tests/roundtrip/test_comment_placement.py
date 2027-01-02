@@ -3031,3 +3031,97 @@ def test_the_nodes_on_one_line_share_the_comment_in_a_snapshot() -> None:
     for _ in range(depth - 1):
         node = node.value[0]
         assert node.comment_before is comment
+
+
+def test_an_included_root_keeps_the_comments_of_its_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The root of a document that is an include does not read the file's comments."""
+    (tmp_path / "child.yaml").write_bytes(b"a: 1\n# child\nb: 2\n")
+    doc = yamlrocks.loads(
+        b"!include child.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    del doc["a"]
+
+    assert doc.node["b"].comment_before == "child"
+    assert doc.node.comment_before is None
+    assert doc.to_tree().comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("source", "first", "path", "expected"),
+    [
+        (b"a: 1\n# c\n\nb: 2\n", "a", ("b",), b"# new\n\nb: 2\n"),
+        (b"- 1\n# c\n\n- 2\n", 0, (0,), b"# new\n\n- 2\n"),
+    ],
+    ids=["key", "item"],
+)
+def test_a_comment_set_on_an_entry_that_became_first_keeps_the_blank_line(
+    source: bytes, first: Any, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """The blank line below a replaced comment stays below the new one."""
+
+    def edit(doc: Any) -> None:
+        del doc[first]
+        _cursor(doc, path).comment_before = "new"
+
+    in_place, rebuilt = _edit_both_ways(source, edit)
+
+    assert in_place == rebuilt == expected
+
+
+def test_a_comment_below_the_dash_of_a_nested_first_item_stays_there() -> None:
+    """A new text for the comment below an inner bare dash lands in its place."""
+    source = b"- -\n    # note\n    7\n"
+    in_place, rebuilt = _edit_both_ways(
+        source, lambda doc: setattr(doc.node[0][0], "comment_before", "new")
+    )
+
+    assert in_place == rebuilt == b"- -\n    # new\n    7\n"
+
+
+@pytest.mark.parametrize("property_name", ["anchor", "tag"])
+def test_a_list_moved_below_its_dash_keeps_its_comment_to_itself(
+    property_name: str,
+) -> None:
+    """Below the dash of a list with an anchor or tag, a comment is not the root's."""
+    doc = yamlrocks.loads(b"- - 1\n  # note\n  - 2\n", option=RT)
+
+    setattr(doc.node[0], property_name, "a" if property_name == "anchor" else "!a")
+    del doc[0][0]
+
+    output = reemit.emit_both_ways(doc)
+    assert b"\n  # note\n  - 2\n" in output
+    assert doc.node.comment_before is None
+    assert doc.to_tree().comment_before is None
+    assert doc.node[0][0].comment_before == "note"
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node.comment_before is None
+    assert reloaded.node[0][0].comment_before == "note"
+
+
+def test_the_nodes_around_an_entry_that_became_first_share_its_comment() -> None:
+    """A snapshot holds one string for the comment of a nested item that became first."""
+    depth = 200
+    inner = b"  " * (depth - 1)
+    source = (
+        b"- " * depth + b"1\n" + inner + b"# " + b"x" * 1000 + b"\n" + inner + b"- 2\n"
+    )
+    doc = yamlrocks.loads(source, option=RT)
+    innermost = doc
+    for _ in range(depth - 1):
+        innermost = innermost[0]
+
+    del innermost[0]
+
+    node = doc.to_tree().value[0]
+    comment = node.comment_before
+    assert comment == "x" * 1000
+    # Every list on the line shares it; the item that holds it has its own.
+    for _ in range(depth - 2):
+        node = node.value[0]
+        assert node.comment_before is comment
+    assert node.value[0].comment_before == comment

@@ -3365,3 +3365,93 @@ def test_a_comment_behind_the_root_of_a_stream_document_is_refused(
         doc[document].node.comment = "note"
 
     assert doc.to_yaml() == source
+
+
+# The first value between braces: the comment above the `{` is the mapping's.
+
+ABOVE_THE_BRACE = [
+    pytest.param(b"# note\n{a: 1, b: 2}\n", ("a",), id="root"),
+    pytest.param(b"k:\n  # note\n  {a: 1, b: 2}\n", ("k", "a"), id="below-a-key"),
+    pytest.param(b"- 0\n# note\n- {a: 1}\n", (1, "a"), id="list-item"),
+    pytest.param(b"k: [\n  # note\n  {a: 1}, 2]\n", ("k", 0, "a"), id="in-a-flow-list"),
+]
+
+
+def node_at(doc: Any, path: tuple[Any, ...]) -> Any:
+    """The cursor at `path` of `doc`."""
+    node = doc.node
+    for step in path:
+        node = node[step]
+    return node
+
+
+def snapshot_at(doc: Any, path: tuple[Any, ...]) -> Any:
+    """The node at `path` of the `to_tree()` snapshot of `doc`."""
+    node = doc.to_tree()
+    for step in path:
+        if node.kind == "mapping":
+            node = next(value for key, value in node.value if key.value == step)
+        else:
+            node = node.value[step]
+    return node
+
+
+@pytest.mark.parametrize(("source", "path"), ABOVE_THE_BRACE)
+def test_the_comment_above_a_brace_is_not_read_for_the_first_value_inside(
+    source: bytes, path: tuple[Any, ...]
+) -> None:
+    """The first value between braces reads no comment from above the `{`."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert node_at(doc, path).comment_before is None
+    assert snapshot_at(doc, path).comment_before is None
+
+
+@pytest.mark.parametrize(("source", "path"), ABOVE_THE_BRACE)
+def test_a_comment_set_on_the_first_value_between_braces_goes_inside_them(
+    source: bytes, path: tuple[Any, ...]
+) -> None:
+    """Setting and clearing a comment on the first value leaves the one above the `{` alone."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    node_at(doc, path).comment_before = "new"
+
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        reloaded = yamlrocks.loads(output, option=RT)
+        assert node_at(reloaded, path).comment_before == "new"
+        assert output.index(b"# note") < output.index(b"{") < output.index(b"# new")
+
+    node_at(doc, path).comment_before = None
+
+    assert doc.to_yaml() == source
+
+
+def test_the_comment_below_a_brace_is_read_for_the_first_value() -> None:
+    """The comment between the `{` and the first key is the one the first value reads."""
+    source = b"k: {\n  # note\n  a: 1, b: 2}\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert doc.node["k"]["a"].comment_before == "note"
+    assert snapshot_at(doc, ("k", "a")).comment_before == "note"
+
+    doc.node["k"]["a"].comment_before = None
+
+    assert doc.to_yaml() == b"k: {\n  a: 1, b: 2}\n"
+
+
+def test_a_comment_set_on_a_first_value_between_braces_is_written() -> None:
+    """A comment set on the first value of a flow mapping below a commented key is not lost."""
+    doc = yamlrocks.loads(b"k: # c\n  {a: 1}\n", option=RT)
+
+    doc.node["k"]["a"].comment_before = "new"
+
+    assert reemit.emit_both_ways(doc) == b"k: # c\n  {\n    # new\n    a: 1\n  }\n"
+
+
+def test_the_value_of_a_pair_without_braces_reads_the_comment_above_the_pair() -> None:
+    """A pair without braces has no `{`, so its value reads the comment above it."""
+    source = b"k: [\n  # note\n  a: 1, 2]\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert doc.node["k"][0]["a"].comment_before == "note"
+    assert snapshot_at(doc, ("k", 0, "a")).comment_before == "note"

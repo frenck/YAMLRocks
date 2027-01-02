@@ -98,6 +98,9 @@ pub(crate) struct Landing {
     is_whole_copy: Cell<bool>,
     /// Whether the value that is replaced is copied into what replaces it.
     wraps_replaced: Cell<bool>,
+    /// Whether the value of the pair that is replaced, a pair without braces
+    /// in a flow sequence, is copied into what replaces it.
+    wraps_pair_value: Cell<bool>,
     /// Whether the copy is written as a directive.
     is_directive: Cell<bool>,
 }
@@ -114,6 +117,9 @@ struct Site {
     trail: Vec<usize>,
     /// The address of the node that is replaced.
     replaced: Option<usize>,
+    /// The address of its value, when it is a pair without braces in a flow
+    /// sequence (`[a: 1]`).
+    replaced_pair_value: Option<usize>,
     /// Whether that node has an anchor, which stays on its place.
     has_anchor: bool,
     /// The files written around the slot. An include of one of them there
@@ -148,6 +154,7 @@ impl Landing {
             own_place: Cell::new(false),
             is_whole_copy: Cell::new(false),
             wraps_replaced: Cell::new(false),
+            wraps_pair_value: Cell::new(false),
             is_directive: Cell::new(false),
         }
     }
@@ -174,6 +181,12 @@ impl Landing {
     /// the comments inside it are there already.
     pub(super) fn wraps_replaced(&self) -> bool {
         self.wraps_replaced.get()
+    }
+
+    /// Whether the value of the pair that is replaced is copied into what
+    /// replaces it, so the comment behind that pair is there already.
+    pub(super) fn wraps_pair_value(&self) -> bool {
+        self.wraps_pair_value.get()
     }
 
     /// Whether `node` or anything in it is a copy of a parsed node.
@@ -321,6 +334,9 @@ impl Landing {
             file_id,
             trail,
             replaced: replaced.map(address),
+            replaced_pair_value: replaced
+                .and_then(super::value_of_pair_without_braces)
+                .map(address),
             has_anchor: replaced.is_some_and(|node| node.anchor().is_some()),
             around,
             include_depth,
@@ -693,6 +709,11 @@ pub(crate) fn copied_node(
     if stays_in_place && place.depth == 0 {
         landing.own_place.set(true);
         return Ok(assigned_null());
+    }
+
+    // The copy keeps the comment behind it, which is the one behind the pair.
+    if place.depth > 0 && site.replaced_pair_value == Some(address(original.node)) {
+        landing.wraps_pair_value.set(true);
     }
 
     let copier = Copier {

@@ -7260,22 +7260,6 @@ fn value_of_pair_without_braces(item: &YamlNode) -> Option<&YamlNode> {
     without_braces.then_some(value)
 }
 
-/// Whether an entry of `node`, at any depth, has `comment` behind it.
-fn holds_inline_comment(node: &YamlNode, comment: Option<&str>) -> bool {
-    let has_it = |entry: &YamlNode| {
-        emit::written_comments(entry).inline == comment || holds_inline_comment(entry, comment)
-    };
-
-    // Grow the native stack on demand. See [`crate::stack`].
-    crate::stack::guard(|| match &node.kind {
-        YamlNodeKind::Mapping(pairs) => pairs
-            .iter()
-            .any(|(key, value)| has_it(key) || has_it(value)),
-        YamlNodeKind::Sequence(items) => items.iter().any(has_it),
-        _ => false,
-    })
-}
-
 /// Mark the comments of `node` changed, as [`mark_place_modified`] does.
 /// `loaded` are its comments from before the edit. A node still as it was
 /// loaded keeps its text, so only its comments are written anew (see
@@ -7810,6 +7794,10 @@ enum Styling {
     /// As an assigned value that holds a copy of the one it replaces, and
     /// the comments inside that one with it.
     Wrapping { is_item: bool },
+    /// As an assigned value that holds a copy of the value of the pair it
+    /// replaces, a pair without braces in a flow sequence, and the comment
+    /// behind that pair with it.
+    WrappingPairValue,
     /// As the parsed node it is a copy of.
     Copied,
 }
@@ -7820,6 +7808,7 @@ impl Styling {
         match &target.landing {
             Some(landing) if landing.is_whole_copy() => Self::Copied,
             Some(landing) if landing.wraps_replaced() => Self::Wrapping { is_item: false },
+            Some(landing) if landing.wraps_pair_value() => Self::WrappingPairValue,
             _ => Self::Assigned(own),
         }
     }
@@ -7885,22 +7874,19 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // A pair written without braces in a flow sequence (`[a: 1, # note`) has
     // the comment behind it on its value. It is the comment of the item all
     // the same, and stays behind what is written there. A pair that is
-    // wrapped goes into the new value with it.
+    // wrapped goes into the new value with it, and so does its value.
     //
     // A value an include directive resolved to has the comments of the file
     // it was read from, which stay in that file: the one behind the pair is
     // the directive's.
     let comment_behind_pair = match styling {
-        Styling::Wrapping { .. } => None,
+        Styling::Wrapping { .. } | Styling::WrappingPairValue => None,
         _ => value_of_pair_without_braces(target)
             .and_then(|value| match value.source() {
                 Some(source) => source.comments.as_deref().cloned(),
                 None => Some(value.to_comments()),
             })
-            .filter(|comments| comments.inline.is_some())
-            // A copy of the pair's value inside the new one brought the
-            // comment along already (`doc["k"][0] = [doc.node["k"][0]["a"]]`).
-            .filter(|comments| !holds_inline_comment(&new_val, comments.inline.as_deref())),
+            .filter(|comments| comments.inline.is_some()),
     };
 
     // A value an include directive resolved to carries the comments of the

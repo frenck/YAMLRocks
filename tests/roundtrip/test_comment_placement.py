@@ -2689,6 +2689,39 @@ def test_a_wrapped_value_of_a_pair_without_braces_has_its_comment_once(
     assert in_place == rebuilt == expected
 
 
+def test_a_replaced_pair_keeps_its_comment_next_to_one_that_reads_the_same() -> None:
+    """A copy of another value with the same comment text does not stand in for it."""
+    in_place, rebuilt = _edit_both_ways(
+        b"k: [a: 1, # c1\n  b]\nother: 2 # c1\n",
+        lambda doc: doc["k"].__setitem__(0, [doc.node["other"]]),
+    )
+
+    expected = b"k: [\n    [\n      2 # c1\n    ], # c1\n    b\n  ]\nother: 2 # c1\n"
+    assert in_place == rebuilt == expected
+
+
+def test_a_replaced_pair_keeps_its_comment_next_to_a_copied_include(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A comment inside an included file says nothing about the one behind the pair."""
+    (tmp_path / "child.yaml").write_bytes(b"x: 2 # c1\n")
+    doc = yamlrocks.loads(
+        b"k: [a: 1, # c1\n  b]\ninc: !include child.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        root_path=tmp_path / "root.yaml",
+        include_dir=tmp_path,
+    )
+
+    doc["k"][0] = [doc.node["inc"]]
+
+    assert doc.to_yaml() == (
+        b"k: [[!include child.yaml], # c1\n  b]\ninc: !include child.yaml\n"
+    )
+    assert reemit.emit_from_tree(doc) == (
+        b"k: [\n    [!include child.yaml], # c1\n    b\n  ]\ninc: !include child.yaml\n"
+    )
+
+
 def test_a_wrapped_pair_without_braces_takes_its_comment_along() -> None:
     """Set inside a new list, the pair keeps its comment, which is written once."""
     in_place, rebuilt = _edit_both_ways(
